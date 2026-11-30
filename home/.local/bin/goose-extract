@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""Extract each archive next to itself, into a new folder named after it (Thunar's "Extract Here into a Folder").
+
+    goose-extract ARCHIVE...
+
+file-roller does the extracting, with its own progress, password and error dialogs; this only picks the folder.
+"photos.zip" goes into "photos/", or "photos (2)/" when that name is taken, so nothing already there is touched or
+asked about. An archive whose only top-level entry is a folder of that same name (a tarball's "pkg-1.0/") is not
+nested twice: that folder's contents move up into the new one. A folder left empty (a broken archive, a cancelled
+password prompt) is removed again. Archives are done one after another.
+"""
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+
+# What Thunar's extract actions (uca.xml) are offered for, each in lower and upper case. They replace the archive
+# plugin's entries (its package is removed, so all extract entries sit together). CONTAINERS hold files and folders, so
+# "Extract Here into a Folder" takes them; a COMPRESSED file alone is one file, so only Extract Here and Extract
+# To... take it.
+CONTAINERS = ('.zip', '.zipx', '.7z', '.rar', '.tar',
+              '.tar.gz', '.tgz', '.tar.xz', '.txz', '.tar.zst', '.tzst', '.tar.bz2', '.tbz2', '.tar.bz', '.tbz',
+              '.tar.lz', '.tar.lzma', '.tlz', '.tar.lz4',
+              '.cab', '.iso', '.jar', '.apk', '.deb', '.rpm', '.cpio', '.lha', '.lzh', '.arj', '.cbz', '.cbr')
+COMPRESSED = ('.gz', '.xz', '.zst', '.bz2', '.bz', '.lz', '.lzma', '.lz4', '.z')
+# Longest first, so "x.tar.gz" loses ".tar.gz" and not just ".gz".
+SUFFIXES = tuple(sorted(CONTAINERS, key=len, reverse=True))
+FALLBACK = 'archive'
+
+
+def folder_name(archive):
+    """The folder an archive extracts into: its name without the archive suffix ("pkg-1.0.tar.gz" -> "pkg-1.0")."""
+    name = Path(archive).name
+    lower = name.lower()
+    for suffix in SUFFIXES:
+        if lower.endswith(suffix):
+            return name[:-len(suffix)] or FALLBACK
+    return Path(name).stem or FALLBACK
+
+
+def make_folder(parent, name):
+    """Create and return a new folder in parent: name, else "name (2)", "name (3)", ... (never an existing one)."""
+    for n in range(1, 1000):
+        path = Path(parent) / (name if n == 1 else f'{name} ({n})')
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f'no free folder name for {name} in {parent}')
+
+
+def tidy(folder, name):
+    """After extracting: remove the folder if nothing landed in it, and lift a lone same-named top folder's contents
+    up into it. Returns 'empty', 'lifted' or 'kept'."""
+    folder = Path(folder)
+    entries = list(os.scandir(folder))
+    if not entries:
+        folder.rmdir()
+        return 'empty'
+    only = entries[0]
+    if len(entries) == 1 and only.name == name and only.is_dir(follow_symlinks=False):
+        # Rename it aside first: one of its children may share its name ("pkg/pkg"). The folder holds nothing else,
+        # so each child then moves up without meeting a name already there.
+        hold = folder / f'.goose-extract-{secrets.token_hex(6)}'
+        os.rename(only.path, hold)
+        for child in os.scandir(hold):
+            os.rename(child.path, folder / child.name)
+        hold.rmdir()
+        return 'lifted'
+    return 'kept'
+
+
+def file_roller():
+    return shutil.which('file-roller') or '/usr/bin/file-roller'
+
+
+def notify(text):
+    """Tell the user about a failure file-roller had no chance to show (Thunar keeps no output of the command)."""
+    try:
+        subprocess.run(['notify-send', '--app-name=Files', '--icon=dialog-warning', 'Extract', text],
+                       check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        print(text, file=sys.stderr)
+
+
+def extract(archive, run=subprocess.run):
+    """Extract one archive into a new folder beside it. Returns the folder, or None when nothing was extracted."""
+    archive = Path(archive).absolute()
+    if not archive.is_file():
+        notify(f'{archive.name} is not a file.')
+        return None
+    name = folder_name(archive)
+    try:
+        folder = make_folder(archive.parent, name)
+    except OSError as error:
+        notify(f'Could not create a folder for {archive.name} in {archive.parent}: {error.strerror or error}')
+        return None
+    try:
+        run([file_roller(), f'--extract-to={folder}', '--force', str(archive)], check=False)
+    except OSError as error:
+        notify(f'Could not start file-roller to extract {archive.name}: {error.strerror or error}')
+    try:
+        if tidy(folder, name) == 'empty':
+            return None
+    except OSError as error:
+        notify(f'Extracted {archive.name} into {folder.name}, but could not tidy it: {error.strerror or error}')
+    return folder
+
+
+def main(argv, run=subprocess.run):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    done = [extract(arg, run=run) for arg in argv]
+    return 0 if all(done) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

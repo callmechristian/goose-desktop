@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -I
+"""Apply GoOSe motion mode without reloading monitors or desktop services."""
+import argparse,json,os,subprocess,tempfile
+from pathlib import Path
+PATH=Path.home()/'.config/xhr1s-desktop/motion-mode'
+def run(argv):
+ r=subprocess.run(argv,text=True,capture_output=True,timeout=6)
+ if r.returncode or 'error' in r.stdout.lower():raise RuntimeError('Motion settings could not be applied: '+(r.stderr or r.stdout).strip()[:200])
+ return r.stdout
+
+def apply(mode):
+ # Only an enumerated value is interpolated into compositor code.
+ if mode not in ('subtle','reduced','off'):raise ValueError('Unknown motion mode')
+ old=PATH.read_text().strip() if PATH.exists() else 'subtle'
+ if old not in ('subtle','reduced','off'):old='subtle'
+ gtk=run(['gsettings','get','org.gnome.desktop.interface','enable-animations']).strip()
+ try:
+  run(['hyprctl','eval','goose_motion_apply("'+mode+'")'])
+  state=json.loads(run(['hyprctl','getoption','animations:enabled','-j']))
+  if bool(state.get('bool',state.get('int',False)))!=(mode!='off'):raise RuntimeError('Compositor did not apply motion mode')
+  run(['gsettings','set','org.gnome.desktop.interface','enable-animations','true' if mode=='subtle' else 'false'])
+  PATH.parent.mkdir(parents=True,exist_ok=True)
+  fd,tmp=tempfile.mkstemp(dir=PATH.parent,prefix='.motion-')
+  try:
+   with os.fdopen(fd,'w') as f:f.write(mode+'\n');f.flush();os.fsync(f.fileno())
+   os.replace(tmp,PATH)
+  finally:Path(tmp).unlink(missing_ok=True)
+ except Exception:
+  subprocess.run(['hyprctl','eval','goose_motion_apply("'+old+'")'],capture_output=True,timeout=6)
+  subprocess.run(['gsettings','set','org.gnome.desktop.interface','enable-animations',gtk],capture_output=True,timeout=6)
+  raise
+if __name__=='__main__':
+ p=argparse.ArgumentParser();p.add_argument('mode',choices=['subtle','reduced','off']);apply(p.parse_args().mode)

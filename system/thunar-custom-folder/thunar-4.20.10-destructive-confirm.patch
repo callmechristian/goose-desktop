@@ -1,0 +1,20 @@
+--- a/thunar/thunar-application.c
++++ b/thunar/thunar-application.c
+@@ -2541,6 +2541,8 @@
+                               _("_Cancel"), GTK_RESPONSE_CANCEL,
+                                 _("_Delete"), GTK_RESPONSE_YES,
+                               NULL);
++      gtk_style_context_add_class (gtk_widget_get_style_context (gtk_dialog_get_widget_for_response (GTK_DIALOG (dialog), GTK_RESPONSE_YES)),
++                                   GTK_STYLE_CLASS_DESTRUCTIVE_ACTION);
+       gtk_dialog_set_default_response (GTK_DIALOG (dialog), GTK_RESPONSE_YES);
+       gtk_message_dialog_format_secondary_text (GTK_MESSAGE_DIALOG (dialog),
+                                                 _("If you delete a file, it is permanently lost."));
+@@ -2795,6 +2797,8 @@
+                           _("_Cancel"), GTK_RESPONSE_CANCEL,
+                             _("_Empty Trash"), GTK_RESPONSE_YES,
+                           NULL);
++  gtk_style_context_add_class (gtk_widget_get_style_context (gtk_dialog_get_widget_for_response (GTK_DIALOG (dialog), GTK_RESPONSE_YES)),
++                               GTK_STYLE_CLASS_DESTRUCTIVE_ACTION);
+   gtk_dialog_set_default_response (GTK_DIALOG (dialog), GTK_RESPONSE_YES);
+   gtk_message_dialog_format_secondary_text (GTK_MESSAGE_DIALOG (dialog),
+                                             _("If you choose to empty the Trash, all items in it will be permanently lost. "

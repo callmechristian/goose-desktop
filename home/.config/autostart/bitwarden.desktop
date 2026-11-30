@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Bitwarden
+Comment=Bitwarden startup script
+Exec=/home/xhr1s/.local/bin/desktop-bitwarden --autostart
+StartupNotify=false
+Terminal=false

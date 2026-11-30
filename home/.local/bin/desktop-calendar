@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Running instances are addressed by pid (desktop-instance-ipc), never quickshell ipc --path.
+PATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")"):$PATH"
+app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ember-calendar"
+export EMBER_CALENDAR_APP_DIR="$app_dir"
+
+requested_day=""
+foreground=false
+quickshell_args=()
+while (($#)); do
+case "$1" in
+    --help|-h)
+        printf '%s\n' 'Ember Calendar — a local, offline calendar.' \
+            'Usage: desktop-calendar [--date YYYY-MM-DD] [--foreground | --check]' \
+            'Layout and controls: ~/.local/share/ember-calendar/' \
+            'Preferences: ~/.config/ember-calendar/settings.json'
+        exit 0
+        ;;
+    --check)
+        command -v quickshell >/dev/null
+        /usr/bin/python3 - <<'PY'
+import gi
+gi.require_version('ECal', '2.0')
+gi.require_version('EDataServer', '1.2')
+try:
+    gi.require_version('ICalGLib', '4.0')
+except ValueError:
+    gi.require_version('ICalGLib', '3.0')
+from gi.repository import ECal, EDataServer, ICalGLib
+print('Quickshell and Evolution Data Server are available.')
+PY
+        exit 0
+        ;;
+    --foreground)
+        shift
+        foreground=true
+        ;;
+    --date)
+        if (($# < 2)) || [[ -z "$2" ]]; then
+            printf '%s\n' '--date requires a date in YYYY-MM-DD format.' >&2
+            exit 2
+        fi
+        requested_day="$2"
+        shift 2
+        ;;
+    *)
+        quickshell_args+=("$1")
+        shift
+        ;;
+esac
+done
+
+if [[ -n "$requested_day" ]]; then
+    /usr/bin/python3 - "$requested_day" <<'PY'
+from datetime import date
+import re
+import sys
+try:
+    value = sys.argv[1]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError
+    date.fromisoformat(value)
+except ValueError:
+    print('--date requires a valid date in YYYY-MM-DD format.', file=sys.stderr)
+    raise SystemExit(2)
+PY
+    export EMBER_CALENDAR_DATE="$requested_day"
+    if desktop-instance-ipc "$app_dir/shell.qml" call calendar openDay "$requested_day" >/dev/null 2>&1; then
+        exit 0
+    fi
+else
+    if desktop-instance-ipc "$app_dir/shell.qml" call calendar show >/dev/null 2>&1; then
+        exit 0
+    fi
+fi
+if $foreground; then
+    exec quickshell --no-duplicate --path "$app_dir/shell.qml" "${quickshell_args[@]}"
+fi
+exec quickshell --no-duplicate --daemonize --path "$app_dir/shell.qml" "${quickshell_args[@]}"

@@ -1,0 +1,15 @@
+[Unit]
+Description=GoOSe quiet local health observer
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/goose-agent
+ExecStart=%h/goose-agent/.venv/bin/python3 -B %h/goose-agent/steward_cli.py scan
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=60
+KillMode=control-group
+StandardInput=null
+Environment=PYTHONDONTWRITEBYTECODE=1
+

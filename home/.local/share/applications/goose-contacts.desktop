@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=GoOSe Contacts
+GenericName=Address Book
+Comment=Personal contacts stored as plain vCard files
+Exec=/home/xhr1s/.local/bin/desktop-contacts
+Icon=addressbook
+Terminal=false
+Categories=Office;ContactManagement;
+Keywords=contacts;address;book;people;vcard;
+StartupNotify=false
+StartupWMClass=goose-contacts
+Actions=NewContact;
+
+[Desktop Action NewContact]
+Name=New contact
+Exec=/home/xhr1s/.local/bin/desktop-contacts gui --new

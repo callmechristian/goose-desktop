@@ -1,0 +1,14 @@
+[Unit]
+Description=Private desktop utility runtime directories
+DefaultDependencies=no
+Before=basic.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --user --create /home/xhr1s/.config/user-tmpfiles.d/xhr1s-desktop-utilities.conf
+
+ExecStartPost=/home/xhr1s/.local/bin/desktop-speech _init
+
+[Install]
+WantedBy=basic.target

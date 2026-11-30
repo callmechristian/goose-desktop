@@ -1,0 +1,286 @@
+#!/usr/bin/python3 -I
+"""The bridge to goose-notify, the resident that owns the desktop's notifications.
+
+Callers (the dock's notification center, desktop-presentation, tests) never talk to Quickshell
+themselves: they run this, which finds the instance by the pid in
+$XDG_RUNTIME_DIR/goose-notify/notify.pid (never by --path: Quickshell's by-path index can name
+another config's instance), checks that pid really runs goose-notify's notify.qml, and calls its
+`notify` IPC target with `quickshell ipc --pid PID call notify ...`. Nothing is stored here: the
+history lives in goose-notify's memory only.
+
+  snapshot            JSON rows, newest first: id, active (it can still act: the app has not been
+                      told it is gone), app, summary, body, icon, critical, time, actions; and,
+                      when present, image, conversation, count and suppressed (it arrived hidden)
+  modes               JSON list of the active modes (goose-game, goose-dnd, xhr1s-presentation)
+  toggle              Do not disturb on or off
+  mode add|remove NAME  one mode on or off (what the dock's game sync and desktop-presentation use)
+  game-banners [on|off|toggle]
+                      without an argument prints on or off: whether routine banners still show while a
+                      game is fullscreen ("Show banners while gaming"; off by default). With one, sets it.
+                      goose-notify keeps it across restarts and reboots; goose-game itself is unchanged,
+                      and Do not disturb still silences the banners
+  dismiss ID          dismiss a notification (it stays in history); dismiss --all dismisses every one
+  invoke ID ACTION    run an action of a notification that can still act; exit status 2 when it
+                      cannot (it expired, was dismissed, or doesn't offer that action), 1 when
+                      goose-notify cannot be reached
+  open ID             a click on a row of the notification center: run the default action when the notification
+                      can still act, and in every case bring the sender's window forward (restored from the
+                      minimized shelf), or start its app when it has no window. Prints ok, launched or
+                      unresolved (no window, nothing to start: exit status 3); exit status 2 when the row is gone
+  restore             bring back the last dismissed or expired notification as a card
+  seen                the notification center was opened: clear the bell's "arrived hidden" mark
+  arrived [ID]        kept for the old mako hook: does nothing (goose-notify records times itself)
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+MAX_ID = 2**32 - 1
+ROWS = 100              # rows per snapshot (goose-notify keeps 100)
+MAX_ACTIONS = 8
+EXPIRED = 2             # invoke's exit status when the notification can no longer act
+UNRESOLVED = 3          # open's exit status when the sender has no window and no app to start
+TIMEOUT = 3             # seconds a call to goose-notify may take
+MODES = ('goose-game', 'goose-dnd', 'xhr1s-presentation')
+QUICKSHELL = '/usr/bin/quickshell'
+# An action key passed on as a plain argument: never an option, never a shell word.
+ACTION = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,127}')
+
+
+class Unreachable(Exception):
+    """goose-notify does not answer (not running, a stale pid file, a failed call)."""
+
+
+def notify_qml():
+    return str(Path.home() / '.local/lib/goose-notify/notify.qml')
+
+
+def runtime_dir():
+    return Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+
+
+def instance_pid():
+    """The pid in notify.pid when that process is a goose-notify (its command line names notify.qml)."""
+    try:
+        first = (runtime_dir() / 'goose-notify/notify.pid').read_text().split('\n', 1)[0]
+        if not re.fullmatch(r'[0-9]{1,10}', first) or int(first) < 2:
+            raise Unreachable('goose-notify is not running')
+        command = Path(f'/proc/{int(first)}/cmdline').read_bytes().decode(errors='replace')
+    except OSError:
+        raise Unreachable('goose-notify is not running') from None
+    if notify_qml() not in command.split('\0'):
+        raise Unreachable('goose-notify is not running')
+    return int(first)
+
+
+def call(function, *args):
+    """The answer of `notify.<function>(args)` on the running instance, stripped."""
+    pid = instance_pid()
+    try:
+        result = subprocess.run([QUICKSHELL, 'ipc', '--pid', str(pid), 'call', 'notify', function, *map(str, args)],
+                                capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unreachable(f'goose-notify did not answer ({error.__class__.__name__})') from None
+    if result.returncode != 0:
+        raise Unreachable('goose-notify did not answer')
+    return result.stdout.strip()
+
+
+def valid_id(value):
+    return type(value) is int and 0 < value <= MAX_ID
+
+
+def text(value, limit):
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def actions(raw):
+    """[{id, label}] kept from goose-notify's rows: keys that are not safe to pass back are dropped,
+    and so are unlabelled actions other than the default (a row click)."""
+    out = []
+    for item in raw if isinstance(raw, list) else ():
+        if len(out) >= MAX_ACTIONS:
+            break
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not ACTION.fullmatch(item['id']):
+            continue
+        label = ' '.join(text(item.get('label'), 64).split())
+        if label or item['id'] == 'default':
+            out.append({'id': item['id'], 'label': label})
+    return out
+
+
+def clean_row(item):
+    """One snapshot row as the center reads it, or None. The service is trusted to be ours, but the
+    center must never have to cope with a malformed row."""
+    if not isinstance(item, dict) or not valid_id(item.get('id')):
+        return None
+    at = item.get('time')
+    row = {'id': item['id'], 'active': item.get('active') is True,
+           'app': text(item.get('app'), 100) or 'Application',
+           'summary': text(item.get('summary'), 300), 'body': text(item.get('body'), 4000),
+           'icon': text(item.get('icon'), 256), 'critical': item.get('critical') is True,
+           'time': at if type(at) is int and 0 < at < 2**40 else None,
+           'actions': actions(item.get('actions'))}
+    for key, limit in (('image', 1024), ('conversation', 128)):
+        if isinstance(item.get(key), str) and item[key]:
+            row[key] = item[key][:limit]
+    if type(item.get('count')) is int and 0 < item['count'] < 10000:
+        row['count'] = item['count']
+    if item.get('suppressed') is True:
+        row['suppressed'] = True
+    if item.get('opens') is True:
+        row['opens'] = True
+    return row
+
+
+def snapshot():
+    try:
+        value = json.loads(call('snapshot'))
+    except ValueError:
+        raise Unreachable('goose-notify sent no list') from None
+    if not isinstance(value, list):
+        raise Unreachable('goose-notify sent no list')
+    rows, seen = [], set()
+    for item in value[:ROWS]:
+        row = clean_row(item)
+        if row and row['id'] not in seen:
+            seen.add(row['id'])
+            rows.append(row)
+    return rows
+
+
+def modes():
+    try:
+        value = json.loads(call('modes'))
+    except ValueError:
+        raise Unreachable('goose-notify sent no modes') from None
+    if not isinstance(value, list):
+        raise Unreachable('goose-notify sent no modes')
+    return [name for name in value if name in MODES]
+
+
+def set_mode(name, on):
+    if name not in MODES:
+        raise ValueError(f'not a notification mode: {name}')
+    if call('mode', name, 'true' if on else 'false') != 'ok':
+        raise Unreachable('goose-notify refused the mode')
+
+
+def game_banners():
+    """Whether routine banners show while a game is fullscreen (goose-notify's setting)."""
+    answer = call('gameBanners')
+    if answer not in ('true', 'false'):
+        raise Unreachable('goose-notify sent no setting')
+    return answer == 'true'
+
+
+def set_game_banners(on):
+    if call('setGameBanners', 'true' if on else 'false') != 'ok':
+        raise Unreachable('goose-notify refused the setting')
+
+
+def invoke(ident, action):
+    """True when the action ran, False when the notification can no longer act (it expired, was
+    dismissed, or doesn't offer that action)."""
+    if not valid_id(ident) or not isinstance(action, str) or not ACTION.fullmatch(action):
+        raise ValueError('invoke needs a notification id and an action name')
+    answer = call('invoke', ident, action)
+    if answer == 'ok':
+        return True
+    if answer == 'expired':
+        return False
+    raise Unreachable('goose-notify could not run the action')
+
+
+def open_sender(ident):
+    """'ok', 'launched' or 'unresolved' (the sender has no window and nothing to start); False when the row is
+    gone from the history."""
+    if not valid_id(ident):
+        raise ValueError('open needs a notification id')
+    answer = call('open', ident)
+    if answer in ('ok', 'launched', 'unresolved'):
+        return answer
+    if answer == 'expired':
+        return False
+    raise Unreachable('goose-notify could not open the sender')
+
+
+def notification_id(value):
+    if not re.fullmatch(r'[0-9]{1,10}', value) or not valid_id(int(value)):
+        raise argparse.ArgumentTypeError('not a notification id')
+    return int(value)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='command', required=True)
+    for name in ('snapshot', 'modes', 'toggle', 'restore', 'seen'):
+        sub.add_parser(name)
+    dismiss = sub.add_parser('dismiss')
+    dismiss.add_argument('--all', action='store_true')
+    dismiss.add_argument('id', nargs='?', type=notification_id)
+    run = sub.add_parser('invoke')
+    run.add_argument('id', type=notification_id)
+    run.add_argument('action')
+    opener = sub.add_parser('open')
+    opener.add_argument('id', type=notification_id)
+    arrived = sub.add_parser('arrived')
+    arrived.add_argument('id', nargs='?', type=notification_id)
+    mode = sub.add_parser('mode')
+    mode.add_argument('operation', choices=('add', 'remove'))
+    mode.add_argument('name', choices=MODES)
+    banners = sub.add_parser('game-banners')
+    banners.add_argument('operation', nargs='?', choices=('on', 'off', 'toggle'))
+    return p
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        if a.command == 'snapshot':
+            print(json.dumps(snapshot()))
+        elif a.command == 'modes':
+            print(json.dumps(modes()))
+        elif a.command == 'toggle':
+            set_mode('goose-dnd', 'goose-dnd' not in modes())
+        elif a.command == 'mode':
+            set_mode(a.name, a.operation == 'add')
+        elif a.command == 'game-banners':
+            if a.operation is None:
+                print('on' if game_banners() else 'off')
+            else:
+                set_game_banners(not game_banners() if a.operation == 'toggle' else a.operation == 'on')
+        elif a.command == 'dismiss':
+            if a.all:
+                call('dismissAll')
+            elif a.id is not None:
+                call('dismiss', a.id)
+        elif a.command == 'invoke':
+            if not invoke(a.id, a.action):
+                print('desktop-notifications: that notification can no longer act', file=sys.stderr)
+                return EXPIRED
+        elif a.command == 'open':
+            answer = open_sender(a.id)
+            if answer is False:
+                print('desktop-notifications: that notification is no longer in the list', file=sys.stderr)
+                return EXPIRED
+            print(answer)
+            if answer == 'unresolved':
+                return UNRESOLVED
+        elif a.command == 'restore':
+            call('restore')
+        elif a.command == 'seen':
+            call('seen')
+        # arrived: nothing to record (the old mako hook)
+    except (OSError, ValueError, Unreachable) as error:
+        print(f'desktop-notifications: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

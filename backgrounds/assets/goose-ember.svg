@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 1920 1080">
+<title>GoOSe — Ember / 01</title>
+<defs>
+ <radialGradient id="ambient" cx="70%" cy="54%" r="67%"><stop stop-color="#1D1B1B"/><stop offset=".6" stop-color="#101214"/><stop offset="1" stop-color="#090B0D"/></radialGradient>
+ <linearGradient id="plane" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#171A1D"/><stop offset=".52" stop-color="#121416"/><stop offset="1" stop-color="#0A0C0E"/></linearGradient>
+ <linearGradient id="seam"><stop stop-color="#262526" stop-opacity="0"/><stop offset=".48" stop-color="#6A4735"/><stop offset=".68" stop-color="#B7744D"/><stop offset="1" stop-color="#392C26" stop-opacity="0"/></linearGradient>
+ <radialGradient id="ember"><stop stop-color="#9F512F" stop-opacity=".13"/><stop offset="1" stop-color="#9F512F" stop-opacity="0"/></radialGradient>
+</defs>
+<path fill="url(#ambient)" d="M0 0H1920V1080H0Z"/>
+<ellipse cx="1360" cy="650" rx="600" ry="360" fill="url(#ember)"/>
+<path d="M-100 1030C380 1010 690 735 1080 654S1690 620 2030 280V1200H-100Z" fill="url(#plane)"/>
+<path d="M-100 1030C380 1010 690 735 1080 654S1690 620 2030 280" fill="none" stroke="url(#seam)" stroke-width="1.2"/>
+<g transform="translate(920 457) scale(1.25)" opacity=".78"><path fill="#EEEAE4" fill-rule="evenodd" d="M5 34 19 38C24 39.5 28 38 30 33L36 15C38 8.5 41.5 5 47 5 52 5 55 8.5 55 13L63 17 54 21 49 18C46.5 18 45 20 44 24L40 39C37 51 30 57 21 55 13 53 8 45 5 34ZM13 41C17 49 26 51 32 43 25 46 19 44 13 41Z"/>
+</g>
+</svg>

@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+import os,sys
+if os.environ.get('MOUSE_RELEASE_PRIVATE_FIXTURE')!='1' or not os.environ.get('XDG_RUNTIME_DIR','').startswith(('/fixture/runtime-','/fixture/r-')):
+    raise SystemExit('Private fixture guard failed')
+if sys.argv[1:4]!=['app','--','/home/xhr1s/.local/bin/desktop-mouse-release']:
+    raise SystemExit('Unexpected launch command')
+os.execv('/usr/bin/python3',['python3',*sys.argv[3:]])

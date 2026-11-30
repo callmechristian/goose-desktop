@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <!-- Google Gemini icon adapted from Arcticons, CC BY-SA 4.0.
+       Original: https://github.com/Arcticons-Team/Arcticons/blob/8866512cc4edbc2650a6478c6264d88db778fe8d/icons/black/google_gemini.svg
+       License: https://creativecommons.org/licenses/by-sa/4.0/
+       Changes: resized and inset onto a 24-unit grid, recolored, stroke adjusted to 2 units. -->
+  <path d="M12 3.041667 C12 7.989208 7.989208 12 3.041667 12" />
+  <path d="M12 20.958333 C12 16.010792 7.989208 12 3.041667 12" />
+  <path d="M12 3.041667 C12 7.989208 16.010792 12 20.958333 12" />
+  <path d="M12 20.958333 C12 16.010792 16.010792 12 20.958333 12" />
+</svg>

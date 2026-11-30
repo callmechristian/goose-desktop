@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Blender 5.2.2
+Keywords=3d;model;modeling;animation;render;sculpt;graphics;
+Comment=3D creation suite
+Exec=/home/xhr1s/.local/opt/blender-5.2.2-linux-x64/blender %f
+Icon=blender
+Terminal=false
+Categories=Graphics;3DGraphics;
+MimeType=application/x-blender;
+StartupWMClass=Blender

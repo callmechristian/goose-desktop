@@ -1,0 +1,305 @@
+#!/usr/bin/python3 -I
+"""fuzzel's dmenu mode, shown by the resident GoOSe palette.
+
+A drop-in for `fuzzel --dmenu` (1.15): the same flags, one row per stdin line (fuzzel's row
+metadata `\\0icon\\x1fNAME` names its icon), the answer on stdout (the row, its index with --index,
+or the typed text) and the same exit status: 0 chosen, 2 cancelled, 1 error. The resident
+launcher (goose-launcher/resident.qml) shows the menu at once, with focus, in the look of the
+Super+Space palette: no window has to start. Without a resident that acknowledges the menu
+within 1.5 s, this process becomes fuzzel (the same argv minus --goose-*, the rows it read), so
+every menu still opens and a SIGTERM still closes it.
+
+Columns as fuzzel has them: --with-nth=N shows each row's N:th tab-separated column (the answer is
+still the whole row) and --match-nth=N matches typed text against the N:th instead (Find files shows
+a name and its folder, and matches the relative path); --nth-delimiter changes the tab. Column
+numbers only: a format string ("{2} {1}") is fuzzel's to show.
+
+Extensions, display only: --goose-meta=SEP shows each row up to the first SEP as its title and the
+rest as a muted note (the answer is still the whole row); --goose-verb=VERB names what Enter does in
+the footer, so pass it only when Enter does that on every row (a text prompt's Rename, a menu
+whose rows all open something), never on a confirm whose rows differ: Cancel must not read Restart (the palette's
+own otherwise: Choose, or Done for a text prompt); --goose-icon=GLYPH is the header glyph (the goose
+mark); --goose-selected=N marks row N (from 0) as a chooser's current value: the picker check, and
+the cursor starts there (fuzzel's cursor too: --select-index). Checks point GOOSE_PICK_SOCKET and
+GOOSE_PICK_FUZZEL elsewhere.
+"""
+import os
+import socket
+import sys
+import time
+
+FUZZEL = '/usr/bin/fuzzel'
+ACK_SECONDS = 1.5
+# A request the palette reads later than this after it was sent is refused (`until`): by the time
+# its acknowledgement could arrive, fuzzel may already show the menu.
+LATE_SECONDS = 1.0
+# Larger menus are fuzzel's: the resident refuses more rows, and parses a request in one go.
+MAX_ROWS = 20000
+MAX_REQUEST = 16 << 20
+MAX_REPLY = 1 << 20
+# The flags goose-pick shows: ones that take a value (--flag=value or --flag value) and switches.
+# Width, lines, layer, logging and cache only concern fuzzel's own window. A menu with any other
+# flag (or without --dmenu) is left to fuzzel.
+VALUES = {'--prompt', '--prompt-only', '--placeholder', '--mesg', '--search', '--width', '--lines',
+          '--layer', '--log-level', '--cache', '--with-nth', '--match-nth', '--nth-delimiter',
+          '--goose-meta', '--goose-verb', '--goose-icon', '--goose-selected'}
+SWITCHES = {'--dmenu', '--index', '--only-match', '--no-icons', '--log-no-syslog'}
+
+
+def index_of(value):
+    """A row or column number as given (ASCII digits), or None."""
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdecimal() else None
+
+
+def parse(argv):
+    """(options, fuzzel's argv: argv without the --goose-* extensions). options is None when
+    only fuzzel can show the menu."""
+    options, fuzzel, known, at = {}, [], True, 0
+    while at < len(argv):
+        arg, step = argv[at], 1
+        name, equals, value = arg.partition('=')
+        if name in VALUES and (equals or at + 1 < len(argv)):
+            if not equals:
+                step, value = 2, argv[at + 1]
+            options[name] = value
+        elif arg in SWITCHES:
+            options[arg] = True
+        else:
+            known = False
+        if not arg.startswith('--goose-'):
+            fuzzel += argv[at:at + step]
+        at += step
+    for name in ('--with-nth', '--match-nth'):
+        if name in options and not index_of(options[name]):
+            known = False                       # a format string, or no column: fuzzel's
+    if len(options.get('--nth-delimiter', '\t')) != 1 or not options.get('--nth-delimiter', '\t').isascii():
+        known = False
+    return (options if known and options.get('--dmenu') else None), fuzzel
+
+
+def rows_of(data):
+    """stdin's rows as (text, icon) bytes: the text is what fuzzel prints for the row. A last
+    empty line is no row."""
+    lines = data.split(b'\n')
+    if lines[-1] == b'':
+        lines.pop()
+    rows = []
+    for line in lines:
+        text, _, metadata = line.partition(b'\0')
+        key, _, icon = metadata.partition(b'\x1f')
+        rows.append((text, icon.partition(b'\x1f')[0] if key == b'icon' else b''))
+    return rows
+
+
+def title_of(prompt):
+    """A prompt as the menu's title: "Workspace: " -> "Workspace", "Shortcuts  /  " ->
+    "Shortcuts"; a question keeps its mark."""
+    while True:
+        title = prompt.rstrip().rstrip(':/>')
+        if title == prompt:
+            return title
+        prompt = title
+
+
+def column(text, delimiter, number):
+    """The number:th column (from 1) of a row's text, as fuzzel's --with-nth reads it ('' past the last)."""
+    columns = text.split(delimiter)
+    return columns[number - 1] if number <= len(columns) else b''
+
+
+def shown(text, icon, separator, icons, delimiter=b'\t', show=0, match=0):
+    """One row as the palette shows it: title, the muted note after --goose-meta's separator, icon,
+    and what typed text matches when that is another column (--match-nth)."""
+    title = (column(text, delimiter, show) if show else text).decode('utf-8', 'replace')
+    head, found, note = title.partition(separator) if separator else (title, '', '')
+    row = {'title': head.strip(), 'subtitle': note.strip()} if found and head.strip() else {'title': title}
+    if icons and icon:
+        row['icon'] = icon.decode('utf-8', 'replace')
+    if match:
+        row['search'] = column(text, delimiter, match).decode('utf-8', 'replace')
+    return row
+
+
+def request_for(options, rows):
+    """The pick request for the resident (one JSON line). text: none = a row only (--only-match),
+    allow = a row or the typed text, only = the typed text (--prompt-only, or no rows). An empty
+    verb leaves Enter's name to the palette, which knows a text prompt is done, not chosen."""
+    if '--prompt-only' in options or (not rows and not options.get('--only-match')):
+        text = 'only'
+    else:
+        text = 'none' if options.get('--only-match') else 'allow'
+    icons = not options.get('--no-icons')
+    separator = options.get('--goose-meta', '')
+    columns = {'delimiter': options.get('--nth-delimiter', '\t').encode(),
+               'show': index_of(options.get('--with-nth')) or 0, 'match': index_of(options.get('--match-nth')) or 0}
+    request = {'v': 1, 'op': 'pick', 'rows': [shown(row, icon, separator, icons, **columns) for row, icon in rows],
+               'title': title_of(options.get('--prompt-only', options.get('--prompt', ''))),
+               'placeholder': options.get('--placeholder', ''), 'message': options.get('--mesg', ''),
+               'query': options.get('--search', ''), 'text': text,
+               'verb': options.get('--goose-verb', ''), 'icon': options.get('--goose-icon') or 'goose'}
+    selected = index_of(options.get('--goose-selected'))
+    # A mark that names no row is left out (the menu still shows).
+    if text != 'only' and selected is not None and selected < len(rows):
+        request['selected'] = selected
+    return request
+
+
+# JSON for the request, by hand: the json module costs a third of this script's start (its re
+# and decoder), and the menu shows as soon as the request is sent, so json loads only after that,
+# to read the answer. Lone surrogates (argv bytes that are no UTF-8) fail at encode(). Past a few
+# hundred rows the json module encodes faster, its import included (Find files' ten thousand rows:
+# about 6 ms against 28), and the answer needs it anyway.
+LONG_MENU = 256
+ESCAPES = {code: '\\u%04x' % code for code in range(0x20)}
+ESCAPES.update({ord('"'): '\\"', ord('\\'): '\\\\', ord('\n'): '\\n', ord('\t'): '\\t'})
+
+
+def request_line(request, rows):
+    """The request as one JSON line (UTF-8, unescaped)."""
+    if len(rows) > LONG_MENU:
+        import json
+        return json.dumps(request, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+    return encoded(request).encode() + b'\n'
+
+
+def encoded(value):
+    if isinstance(value, str):
+        return '"' + value.translate(ESCAPES) + '"'
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return '[' + ','.join(encoded(item) for item in value) + ']'
+    if isinstance(value, dict):
+        return '{' + ','.join(encoded(key) + ':' + encoded(item) for key, item in value.items()) + '}'
+    raise TypeError('not JSON')
+
+
+def socket_path():
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    return os.environ.get('GOOSE_PICK_SOCKET') or (
+        os.path.join(runtime, 'goose-launcher', 'launcher.sock') if runtime else None)
+
+
+def answer(line, rows, text, indexed):
+    """The exit status for the resident's answer, after printing what the caller reads."""
+    import json
+    if not line:
+        return 2                            # the resident went away: the menu is gone
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        reply = {}
+    if reply.get('cancel') is True:
+        return 2                            # Esc, a click away, or another menu took its place
+    index, typed = reply.get('index'), reply.get('text')
+    if type(index) is int and 0 <= index < len(rows):
+        out = str(index).encode() if indexed else rows[index][0]
+    elif isinstance(typed, str) and text != 'none' and '\0' not in typed:
+        # One line, as fuzzel's field holds: a pasted line break is a space.
+        out = typed.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ').encode('utf-8', 'replace')
+    else:
+        print('goose-pick: the palette sent an answer this menu does not take.', file=sys.stderr)
+        return 1
+    try:
+        sys.stdout.buffer.write(out + b'\n')
+        sys.stdout.buffer.flush()
+    except OSError:
+        return 1
+    return 0
+
+
+def pick(request, rows, indexed):
+    """Show the menu on the resident palette: the exit status, or None when fuzzel has to show it
+    (no resident, too large a menu, no acknowledgement within ACK_SECONDS, or a refusal). Once
+    acknowledged, it waits for the user however long they take; a SIGTERM ends this process,
+    which closes the connection, and the palette closes the menu at once."""
+    path = socket_path()
+    if not path or len(rows) > MAX_ROWS:
+        return None
+    try:
+        message = request_line(dict(request, until=int((time.time() + LATE_SECONDS) * 1000)), rows)
+    except UnicodeError:
+        return None                         # an argument that is no text (fuzzel takes its bytes as they are)
+    if len(message) > MAX_REQUEST:
+        return None
+    deadline = time.monotonic() + ACK_SECONDS
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        try:
+            connection.settimeout(ACK_SECONDS)
+            connection.connect(path)
+            connection.settimeout(max(0.01, deadline - time.monotonic()))
+            connection.sendall(message)
+            import json                     # after the send: the palette shows the menu meanwhile
+            replies = connection.makefile('rb')
+            connection.settimeout(max(0.01, deadline - time.monotonic()))
+            ack = json.loads(replies.readline(MAX_REPLY))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(ack, dict) or ack.get('ack') is not True:
+            if isinstance(ack, dict) and isinstance(ack.get('error'), str):
+                print('goose-pick: the palette refused this menu: ' + ack['error'][:200], file=sys.stderr)
+            return None
+        # The palette shows the menu now; nothing from here on may open fuzzel as well.
+        connection.settimeout(None)
+        try:
+            line = replies.readline(MAX_REPLY)
+        except OSError:
+            line = b''
+    return answer(line, rows, request['text'], indexed)
+
+
+def become_fuzzel(argv, data=None):
+    """Turn into fuzzel (exec: the same process), so its output and exit status are the answer and
+    a SIGTERM (an outside click, a menu's own hide) closes it as before. data: the stdin already
+    read, fed through a pipe by a short-lived writer (a long list overflows a pipe buffer)."""
+    program = os.environ.get('GOOSE_PICK_FUZZEL') or FUZZEL
+    if data is not None:
+        reader, writer = os.pipe()
+        if os.fork() == 0:
+            # The writer is a grandchild, reparented at once: fuzzel never gets a child to reap.
+            os.close(reader)
+            if os.fork() == 0:
+                try:
+                    with open(writer, 'wb') as pipe:
+                        pipe.write(data)
+                except OSError:             # fuzzel stopped reading
+                    pass
+            os._exit(0)
+        os.close(writer)
+        os.wait()
+        os.dup2(reader, 0)
+        os.close(reader)
+    try:
+        os.execv(program, [program, *argv])
+    except OSError as error:
+        print(f'goose-pick: {program} could not start: {error.strerror}', file=sys.stderr)
+        return 1
+
+
+def main(argv):
+    options, fuzzel = parse(argv)
+    if options is None:
+        return become_fuzzel(fuzzel)
+    if '--prompt-only' in options:          # fuzzel reads no stdin then
+        data, rows = None, []
+    else:
+        data = sys.stdin.buffer.read() if sys.stdin else b''
+        rows = rows_of(data)
+    request = request_for(options, rows)
+    status = pick(request, rows, bool(options.get('--index')))
+    if status is not None:
+        return status
+    if 'selected' in request:
+        fuzzel.append('--select-index=%d' % request['selected'])  # fuzzel has no check: its cursor starts there
+    return become_fuzzel(fuzzel, data)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(2)

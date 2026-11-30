@@ -1,0 +1,3 @@
+#!/bin/sh
+unset DEBUG
+exec "/home/xhr1s/.local/opt/bitwarden/Bitwarden.AppImage" "$@"

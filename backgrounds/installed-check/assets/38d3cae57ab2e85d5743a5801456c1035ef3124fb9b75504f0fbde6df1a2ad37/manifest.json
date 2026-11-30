@@ -1,0 +1,14 @@
+{
+  "pipeline": "background-v1",
+  "source_sha256": "38d3cae57ab2e85d5743a5801456c1035ef3124fb9b75504f0fbde6df1a2ad37",
+  "files": {
+    "poster.png": "0008650762a31e92c7b12d8605a9372115fa5d85bf0350e1c3770049abde1238"
+  },
+  "result": {
+    "width": 1,
+    "height": 1,
+    "frames": 1,
+    "duration_ms": 0,
+    "animation": false
+  }
+}

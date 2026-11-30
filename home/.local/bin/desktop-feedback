@@ -1,0 +1,57 @@
+#!/usr/bin/python3 -I
+"""Apply a hardware key action and show its measured result in the shell."""
+import argparse,fcntl,json,os,re,subprocess
+
+def run(args):
+    return subprocess.run(args,check=True,text=True,capture_output=True,timeout=3).stdout
+
+SHELL_CONFIG='/home/xhr1s/.config/quickshell/shell.qml'
+PID_CACHE='/run/user/'+str(os.getuid())+'/goose-feedback.shell-pid'
+
+def shell_pid():
+    """The desktop shell's pid. `quickshell ipc --path` can resolve to another instance (the wallpaper
+    is filed under the shell's path), so find the instance by its exact config path instead."""
+    try:
+        pid=int(open(PID_CACHE).read())
+        if 'quickshell' in open('/proc/%d/cmdline'%pid,'rb').read().decode(errors='replace'): return pid
+    except (OSError,ValueError): pass
+    listed=json.loads(subprocess.run(['quickshell','list','--all','--json'],capture_output=True,text=True,timeout=2).stdout or '[]')
+    for item in listed if isinstance(listed,list) else []:
+        if isinstance(item,dict) and os.path.realpath(str(item.get('config_path',''))) == SHELL_CONFIG and type(item.get('pid')) is int:
+            with open(PID_CACHE,'w') as cache: cache.write(str(item['pid']))
+            return item['pid']
+    return None
+
+def indicate(kind,value,muted):
+    pid=shell_pid()
+    if pid is None: return
+    result=subprocess.run(['quickshell','ipc','--pid',str(pid),'call','feedback','indicate',kind,str(value),str(muted).lower()],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=2)
+    if result.returncode:
+        # A restarted shell has a new pid: forget the cached one and try once more.
+        try: os.unlink(PID_CACHE)
+        except OSError: pass
+        pid=shell_pid()
+        if pid is not None:
+            subprocess.run(['quickshell','ipc','--pid',str(pid),'call','feedback','indicate',kind,str(value),str(muted).lower()],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=2)
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['volume-up','volume-down','mute','mic-mute','brightness-up','brightness-down']);a=p.parse_args().action
+    # Serialise key repeats so older readings cannot replace newer ones.
+    with open('/run/user/'+str(os.getuid())+'/goose-feedback.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        muted=False
+        if a.startswith('brightness'):
+            run(['brightnessctl','--min-value=2','set','+5%' if a.endswith('up') else '5%-'])
+            current=int(run(['brightnessctl','get']));maximum=int(run(['brightnessctl','max']))
+            value=round(100*current/max(1,maximum));kind='brightness'
+        else:
+            target='@DEFAULT_AUDIO_SOURCE@' if a=='mic-mute' else '@DEFAULT_AUDIO_SINK@'
+            if a in ('mute','mic-mute'): run(['wpctl','set-mute',target,'toggle'])
+            else: run(['wpctl','set-volume','-l','1',target,'5%+' if a.endswith('up') else '5%-'])
+            status=run(['wpctl','get-volume',target]);match=re.search(r'Volume:\s*([0-9.]+)',status)
+            if not match: return
+            value=round(float(match[1])*100);muted='MUTED' in status;kind='microphone' if a=='mic-mute' else 'volume'
+        # Hardware change succeeds even if the shell is restarting.
+        try: indicate(kind,value,muted)
+        except (OSError,ValueError,subprocess.SubprocessError): pass
+if __name__=='__main__':main()

@@ -1,0 +1,1098 @@
+#!/usr/bin/python3 -I
+"""Show, hide and place the camera bubble: a round camera view in a screen corner, above every window
+and click-through, so it shows in screen recordings and calls without getting in the way.
+
+    desktop-webcam on|off|toggle|menu|status [--json] [--device laptop|phone] [--monitor NAME]
+                   [--corner bl|br|tl|tr] [--size s|m|l]
+
+on shows it (a bubble that shows already moves to the new place), off hides it and stops the camera,
+toggle does whichever fits, menu opens the camera bubble menu on the palette (show or hide, camera,
+position, size, screen) and status prints the state (--json: the status file's object). --device,
+--corner and --size are remembered in ~/.config/xhr1s-desktop/webcam.json once the bubble shows with
+them (a camera that can't start leaves the bubble that shows, and the settings, as they were);
+--monitor is for this showing only. Without it the bubble goes to the screen a recording captures,
+into the recorded region's corner when it fits there, else to the focused screen.
+
+The bubble is its own Quickshell instance (~/.local/lib/goose-camera-bubble/shell.qml), started with
+`uwsm-app -- /usr/bin/quickshell --no-duplicate --path <it>` (what it should show goes in its
+environment, never in that argv), found by that exact config path in `quickshell list --all --json`,
+steered with `quickshell ipc --pid PID call cameraBubble ...` and ended with SIGKILL by pid, never
+`quickshell kill`. The phone camera is started first with `desktop-phone camera on --wait 15`; the
+bubble turns it off again when it started it and no other app reads it. State for the dock:
+/run/user/<uid>/desktop-webcam/status.json, {"version": 1, "visible", "device", "path", "monitor",
+"corner", "size", "error"}. Errors print on stderr and show as a notification (status excepted).
+
+Internal, run by the bubble: `_report CODE TOKEN` (it gave up: write the error, end it),
+`_follow TOKEN` (a recording started: move it there) and `_watch PID TOKEN` (started as it starts:
+wait for that instance to end; an end nobody asked for, such as a crash or the Task Manager, turns
+the status off and says so). A TOKEN that is not the running bubble's is ignored, so a late report
+from a replaced bubble changes nothing.
+"""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = Path('/home/xhr1s')
+UID = os.getuid()
+RUNTIME_ROOT = Path('/run/user') / str(UID)
+RUNTIME = RUNTIME_ROOT / 'desktop-webcam'
+STATUS = RUNTIME / 'status.json'
+INSTANCE = RUNTIME / 'instance.json'
+LOCK = RUNTIME / 'lock'
+SETTINGS = HOME / '.config/xhr1s-desktop/webcam.json'
+CONFIG = HOME / '.local/lib/goose-camera-bubble/shell.qml'
+GOOSE_PICK = HOME / '.local/bin/goose-pick'
+DESKTOP_PHONE = HOME / '.local/bin/desktop-phone'
+PHONE_STATUS = RUNTIME_ROOT / 'desktop-phone/status.json'
+CAPTURE = RUNTIME_ROOT / 'desktop-capture'
+QUICKSHELL = '/usr/bin/quickshell'
+UWSM_APP = '/usr/bin/uwsm-app'
+HYPRCTL = '/usr/bin/hyprctl'
+NOTIFY_SEND = '/usr/bin/notify-send'
+SYSFS_VIDEO = Path('/sys/class/video4linux')
+DEV = Path('/dev')
+PROC = Path('/proc')
+
+DEVICES = ('laptop', 'phone')
+# Bottom left by default: the dock's popovers open above its right island, the recording badge
+# sits at the top right.
+CORNERS = ('bl', 'br', 'tl', 'tr')
+SIZES = ('s', 'm', 'l')
+DEFAULT_SETTINGS = {'version': 1, 'device': 'laptop', 'corner': 'bl', 'size': 'm'}
+DEVICE_LABELS = {'laptop': 'Laptop camera', 'phone': 'Phone camera'}
+CORNER_LABELS = {'bl': 'Bottom left', 'br': 'Bottom right', 'tl': 'Top left', 'tr': 'Top right'}
+SIZE_LABELS = {'s': 'Small', 'm': 'Medium', 'l': 'Large'}
+# The phone's camera arrives through v4l2loopback (video_nr=10, card_label "Phone camera").
+PHONE_LABEL = 'Phone camera'
+PHONE_NODE = '/dev/video10'
+LAPTOP_NODE = '/dev/video0'
+PHONE_WAIT = '15'
+# What the bubble's phases mean here: a camera that is opening or running is the bubble showing.
+SHOWING = ('starting', 'active')
+ERRORS = {
+    'missing': {'laptop': 'No camera was found.', 'phone': "Your phone camera isn't on."},
+    'busy': 'The camera is in use by another app.',
+    'failed': "The camera didn't start.",
+    'stalled': "The camera isn't sending a picture.",
+    'lost': 'The camera stopped sending a picture.',
+    'screen': 'The screen with the camera bubble was disconnected.',
+}
+UNEXPECTED = 'The camera bubble stopped unexpectedly.'
+NOT_STARTED = "The camera bubble didn't start."
+UNLISTED = "Couldn't check the camera bubble. Try again."
+MONITOR_NAME = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+TOKEN = re.compile(r'[0-9a-f]{32}\Z')
+RUN_ID = re.compile(r'[0-9a-f]{32}\Z')
+GEOMETRY = re.compile(r'(-?\d{1,6}),(-?\d{1,6}) (\d{1,6})x(\d{1,6})\Z')
+VIDEO_NODE = re.compile(r'/dev/video\d{1,3}\Z')
+MAX_JSON = 64 * 1024
+# Variables a Quickshell started from here must not inherit: another config's selection, import
+# paths that would shadow the system's modules, preloads, and the bubble's own test switches.
+DROP_ENV = frozenset({'QS_CONFIG_PATH', 'QS_CONFIG_NAME', 'QS_MANIFEST', 'QML_IMPORT_PATH',
+                      'QML2_IMPORT_PATH', 'QT_PLUGIN_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+                      'PYTHONPATH', 'PYTHONHOME'})
+LOCK_SECONDS = 30
+# A watcher outwaits the longest change (a phone camera's start, then a launch).
+WATCH_LOCK_SECONDS = 120
+REGISTER_SECONDS = 8
+CAMERA_SECONDS = 4
+HIDE_FADE = 0.2          # the circle's fade-out (Theme.durFast is 110 ms) before the instance ends
+POLL = 0.1
+
+
+class WebcamError(Exception):
+    def __init__(self, message, shown=False):
+        super().__init__(message)
+        # The bubble showed this itself (its pill): no notification on top of it.
+        self.shown = shown
+
+
+def presentation_active():
+    """Whether presentation mode is on (desktop-presentation's status file, read without its lock)."""
+    try:
+        fd = os.open(RUNTIME_ROOT / 'desktop-presentation/status.json',
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != UID or info.st_size > 32768:
+                return False
+            value = json.loads(source.read(32768))
+    except (OSError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get('active') is True
+
+
+def notify(message):
+    # While presenting, only a notice sent as Presenting (fixed text, no private content) stays visible.
+    name = ('--app-name=Presenting', '--category=goose.presenting') if presentation_active() else (
+        '--app-name=Camera bubble',)
+    try:
+        subprocess.run([NOTIFY_SEND, *name,
+                        '--hint=string:x-canonical-private-synchronous:desktop-webcam',
+                        '--expire-time=6000', '--', 'Camera bubble', message],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=3, check=False, env=child_env())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def child_env(extra=None):
+    env = {key: value for key, value in os.environ.items()
+           if key not in DROP_ENV and not key.startswith('GOOSE_CAMERA_BUBBLE')}
+    env.setdefault('PATH', '/usr/local/bin:/usr/bin:/bin')
+    env.update(extra or {})
+    return env
+
+
+def run(argv, timeout, **kwargs):
+    """A direct child's result, or None when it could not run or answer in time."""
+    try:
+        return subprocess.run(argv, stdin=kwargs.pop('stdin', None if 'input' in kwargs else subprocess.DEVNULL),
+                              capture_output=True, text=True, timeout=timeout, check=False,
+                              env=kwargs.pop('env', None) or child_env(), **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# ---- Files
+
+def private_folder(path, create_mode=0o700, private=True):
+    try:
+        path.mkdir(mode=create_mode)
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != UID
+            or info.st_mode & (0o077 if private else 0o022)):
+        raise WebcamError("The camera bubble's folder " + str(path).replace(str(HOME), '~', 1)
+                          + " must be your own and not shared.")
+    return path
+
+
+def runtime():
+    return private_folder(RUNTIME)
+
+
+def read_json(path, private=True):
+    """A small JSON file of this user's, or None (missing, unsafe, unreadable, not JSON)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != UID or info.st_size > MAX_JSON
+                    or info.st_mode & (0o077 if private else 0o022)):
+                return None
+            return json.loads(source.read(MAX_JSON + 1))
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+
+
+def write_json(path, value):
+    fd, temporary = tempfile.mkstemp(prefix='.webcam-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as output:
+            json.dump(value, output, separators=(', ', ': '))
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked(wait=True, seconds=None):
+    """The camera bubble's lock: one change at a time (reentrant within this process). Yields False
+    when wait=False and another process holds it; waits LOCK_SECONDS, or `seconds`."""
+    if locked.depth:
+        locked.depth += 1
+        try:
+            yield True
+        finally:
+            locked.depth -= 1
+        return
+    runtime()
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != UID or info.st_nlink != 1:
+            raise WebcamError("The camera bubble's lock is not a private file.")
+        deadline = time.monotonic() + ((LOCK_SECONDS if seconds is None else seconds) if wait else 0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    if not wait:
+                        yield False
+                        return
+                    raise WebcamError('The camera bubble is busy with another change. Try again.') from None
+                time.sleep(0.05)
+        locked.depth = 1
+        try:
+            yield True
+        finally:
+            locked.depth = 0
+    finally:
+        os.close(fd)
+
+
+locked.depth = 0
+
+
+# ---- Settings and state
+
+def valid_settings(value):
+    return (isinstance(value, dict) and set(value) == set(DEFAULT_SETTINGS)
+            and type(value['version']) is int and value['version'] == 1
+            and value['device'] in DEVICES and value['corner'] in CORNERS and value['size'] in SIZES)
+
+
+def load_settings():
+    """The remembered camera, corner and size; the defaults for a missing, unsafe or invalid file
+    (the next change writes a good one)."""
+    value = read_json(SETTINGS, private=False)
+    return dict(value) if valid_settings(value) else dict(DEFAULT_SETTINGS)
+
+
+def save_settings(settings):
+    if not valid_settings(settings):
+        raise WebcamError('Camera bubble settings must name a camera, a corner and a size.')
+    private_folder(SETTINGS.parent, private=False)
+    write_json(SETTINGS, {key: settings[key] for key in DEFAULT_SETTINGS})
+
+
+def read_instance():
+    """What the running bubble was started with (its token, request, phone claim), or {}."""
+    value = read_json(INSTANCE)
+    if not isinstance(value, dict) or value.get('version') != 1 or not isinstance(value.get('token'), str):
+        return {}
+    return value
+
+
+def write_instance(value):
+    runtime()
+    write_json(INSTANCE, dict(value, version=1))
+
+
+def clear_instance():
+    try:
+        INSTANCE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def status_object(visible, kind, path, monitor, settings, error):
+    return {'version': 1, 'visible': bool(visible), 'device': kind,
+            'path': path if isinstance(path, str) and VIDEO_NODE.match(path) else default_node(kind),
+            'monitor': monitor if isinstance(monitor, str) and MONITOR_NAME.match(monitor) else '',
+            'corner': settings['corner'], 'size': settings['size'], 'error': error or None}
+
+
+def publish(visible, kind, path, monitor, settings, error=None):
+    runtime()
+    state = status_object(visible, kind, path, monitor, settings, error)
+    write_json(STATUS, state)
+    return state
+
+
+def read_status():
+    value = read_json(STATUS)
+    keys = ('version', 'visible', 'device', 'path', 'monitor', 'corner', 'size', 'error')
+    if (not isinstance(value, dict) or set(value) != set(keys) or value.get('version') != 1
+            or type(value.get('visible')) is not bool or value.get('device') not in DEVICES
+            or value.get('corner') not in CORNERS or value.get('size') not in SIZES):
+        return None
+    return value
+
+
+# ---- Cameras
+
+def default_node(kind):
+    return PHONE_NODE if kind == 'phone' else LAPTOP_NODE
+
+
+def video_nodes():
+    """(node name, card name, driver, index) of each V4L2 device, in number order."""
+    nodes = []
+    try:
+        entries = list(SYSFS_VIDEO.iterdir())
+    except OSError:
+        return nodes
+    for entry in entries:
+        match = re.fullmatch(r'video(\d{1,3})', entry.name)
+        if not match:
+            continue
+        try:
+            name = (entry / 'name').read_text(errors='replace').strip()[:120]
+        except OSError:
+            name = ''
+        try:
+            index = int((entry / 'index').read_text().strip())
+        except (OSError, ValueError):
+            index = 0
+        driver = os.path.basename(os.path.realpath(entry / 'device/driver')) if (entry / 'device/driver').exists() else ''
+        nodes.append((int(match.group(1)), entry.name, name, driver, index))
+    return [(name, card, driver, index) for _, name, card, driver, index in sorted(nodes)]
+
+
+def laptop_camera():
+    """(device node, card name) of the built-in UVC camera's capture node, or (None, '')."""
+    for node, card, driver, index in video_nodes():
+        if driver == 'uvcvideo' and index == 0 and card != PHONE_LABEL:
+            return str(DEV / node), card
+    return None, ''
+
+
+def phone_node():
+    """The phone camera's loopback node (by its card name, else /dev/video10), or None when it does
+    not exist (v4l2loopback loads at boot)."""
+    for node, card, _, _ in video_nodes():
+        if card == PHONE_LABEL:
+            return str(DEV / node)
+    return PHONE_NODE if os.path.exists(PHONE_NODE) else None
+
+
+def phone_status():
+    value = read_json(PHONE_STATUS)
+    return value if isinstance(value, dict) else {}
+
+
+def phone_camera_on():
+    """Start the phone's camera through desktop-phone: (node, facing, already on)."""
+    if not os.access(DESKTOP_PHONE, os.X_OK):
+        raise WebcamError("The phone tools aren't installed, so your phone camera can't start.")
+    node = phone_node()
+    if node is None:
+        raise WebcamError('The phone camera device is missing. It loads at startup: restart the laptop, then try again.')
+    camera = phone_status().get('camera')
+    already = isinstance(camera, dict) and camera.get('active') is True
+    result = run([str(DESKTOP_PHONE), 'camera', 'on', '--wait', PHONE_WAIT], timeout=int(PHONE_WAIT) + 15)
+    if result is None or result.returncode:
+        if result is not None and result.returncode == 3:
+            raise WebcamError("Your phone isn't connected, so its camera can't start.")
+        raise WebcamError("Your phone camera didn't start.")
+    camera = phone_status().get('camera')
+    camera = camera if isinstance(camera, dict) else {}
+    path = camera.get('device') if isinstance(camera.get('device'), str) and VIDEO_NODE.match(camera['device']) else node
+    facing = camera.get('facing') if camera.get('facing') in ('front', 'back') else 'front'
+    return path, facing, already
+
+
+def readers(path):
+    """The pids of this user's processes that have `path` open, except the phone camera's producer."""
+    target = os.path.realpath(path)
+    found = []
+    try:
+        entries = list(PROC.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != UID or (entry / 'comm').read_text().strip() == 'scrcpy':
+                continue
+            for fd in (entry / 'fd').iterdir():
+                try:
+                    if os.readlink(fd) == target:
+                        found.append(int(entry.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return found
+
+
+def release_phone(instance):
+    """Turn the phone's camera off again when this bubble turned it on and no other app reads it."""
+    if instance.get('kind') != 'phone' or instance.get('phone_claimed') is not True:
+        return
+    path = instance.get('path') if isinstance(instance.get('path'), str) else PHONE_NODE
+    if readers(path) or not os.access(DESKTOP_PHONE, os.X_OK):
+        return
+    run([str(DESKTOP_PHONE), 'camera', 'off'], timeout=20)
+
+
+# ---- Screens
+
+def monitors():
+    """The enabled screens in logical pixels: [{name, x, y, w, h, focused, description}]."""
+    result = run([HYPRCTL, '-j', 'monitors'], timeout=3)
+    try:
+        listed = json.loads(result.stdout) if result is not None and not result.returncode else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        raise WebcamError("Couldn't read the screens.")
+    screens = []
+    for item in listed:
+        if not isinstance(item, dict) or item.get('disabled') is True:
+            continue
+        name = item.get('name')
+        values = [item.get(key) for key in ('x', 'y', 'width', 'height')]
+        scale = item.get('scale')
+        if (not isinstance(name, str) or not MONITOR_NAME.match(name) or any(type(v) is not int for v in values)
+                or not isinstance(scale, (int, float)) or isinstance(scale, bool) or not 0.1 <= scale <= 10
+                or values[2] <= 0 or values[3] <= 0):
+            continue
+        width, height = round(values[2] / scale), round(values[3] / scale)
+        if type(item.get('transform')) is int and item['transform'] % 2:
+            width, height = height, width
+        description = item.get('description') if isinstance(item.get('description'), str) else ''
+        description = re.sub(r'[\x00-\x1f\x7f]', ' ', description).strip()[:80]
+        screens.append({'name': name, 'x': values[0], 'y': values[1], 'w': width, 'h': height,
+                        'focused': item.get('focused') is True, 'description': description})
+    if not screens:
+        raise WebcamError('No screen is available for the camera bubble.')
+    return screens
+
+
+def alive(pid):
+    try:
+        state = (PROC / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state not in ('Z', 'X')
+
+
+def recording_target(screens):
+    """(screen name, region in that screen's coordinates or None for all of it) of the screen
+    recording that is starting or running, else None.
+
+    desktop-capture's journal holds the recorded rectangle (`geometry`, layout pixels). Newer ones
+    also say `mode` (screen or region) and `monitor`, the screen that holds it, for a region too:
+    that name stands for the whole screen only when the recording is of the screen (or when no
+    rectangle is there to go by)."""
+    status = read_json(CAPTURE / 'status.json')
+    if (not isinstance(status, dict) or status.get('recording') is not True
+            or status.get('phase', 'recording') not in ('starting', 'recording')):
+        return None
+    worker = status.get('worker_pid')
+    if type(worker) is int and worker > 0 and not alive(worker):
+        return None
+    run_id = status.get('run_id')
+    if not isinstance(run_id, str) or not RUN_ID.match(run_id):
+        return None
+    journal = read_json(CAPTURE / (run_id + '.json'))
+    journal = journal if isinstance(journal, dict) and journal.get('run_id') == run_id else {}
+    names = {screen['name'] for screen in screens}
+    named = next((source['monitor'] for source in (status, journal)
+                  if isinstance(source.get('monitor'), str) and source['monitor'] in names), None)
+    mode = next((source['mode'] for source in (status, journal) if source.get('mode') in ('screen', 'region')), None)
+    if named and mode == 'screen':
+        return named, None
+    match = GEOMETRY.match(journal.get('geometry', '')) if isinstance(journal.get('geometry'), str) else None
+    if not match:
+        return (named, None) if named else None
+    x, y, w, h = (int(value) for value in match.groups())
+    best, best_overlap = None, 0
+    for screen in screens:
+        left, top = max(x, screen['x']), max(y, screen['y'])
+        right, bottom = min(x + w, screen['x'] + screen['w']), min(y + h, screen['y'] + screen['h'])
+        overlap = max(0, right - left) * max(0, bottom - top)
+        if overlap > best_overlap:
+            best, best_overlap = (screen, [left - screen['x'], top - screen['y'], right - left, bottom - top]), overlap
+    if best is None:
+        return (named, None) if named else None
+    screen, area = best
+    if area == [0, 0, screen['w'], screen['h']]:
+        area = None
+    return screen['name'], area
+
+
+def target(screens, monitor=None):
+    """(screen name, recorded region or None) for a new showing: the one asked for, the recording's,
+    else the focused screen."""
+    if monitor is not None:
+        if not any(screen['name'] == monitor for screen in screens):
+            raise WebcamError('There is no screen called ' + monitor + '.')
+        return monitor, None
+    recording = recording_target(screens)
+    if recording:
+        return recording
+    focused = next((screen for screen in screens if screen['focused']), screens[0])
+    return focused['name'], None
+
+
+# ---- The bubble's instances
+
+def instances():
+    """The pids of the camera bubble's running instances (by exact config path), or None when
+    Quickshell couldn't list them (it failed or didn't answer in time). None is never "none runs":
+    a bubble that may well be showing is never taken for gone."""
+    result = run([QUICKSHELL, 'list', '--all', '--json'], timeout=5)
+    if result is None or result.returncode:
+        return None
+    text = result.stdout.strip()
+    if text.startswith('No running instances'):      # what it prints, with status 0, when none runs
+        return []
+    try:
+        listed = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(listed, list):
+        return None
+    wanted = os.path.realpath(CONFIG)
+    pids = []
+    for item in listed:
+        if not isinstance(item, dict):
+            continue
+        pid, path = item.get('pid'), item.get('config_path')
+        if (type(pid) is not int or pid <= 1 or not isinstance(path, str)
+                or os.path.realpath(path) != wanted or not quickshell_process(pid)):
+            continue
+        pids.append(pid)
+    return pids
+
+
+def quickshell_process(pid):
+    """Whether `pid` is this user's Quickshell running the camera bubble (never the dock or another
+    surface, whatever a stale listing says)."""
+    try:
+        if (PROC / str(pid)).stat().st_uid != UID:
+            return False
+        comm = (PROC / str(pid) / 'comm').read_text().strip()
+        cmdline = (PROC / str(pid) / 'cmdline').read_bytes()
+    except OSError:
+        return False
+    return comm in ('quickshell', 'qs') and CONFIG.parent.name.encode() in cmdline and alive(pid)
+
+
+def ipc(pid, function, *args, timeout=3):
+    """The answer of the instance's cameraBubble IPC function, or None. (Quickshell answers "Target not
+    found." with status 0 while the config is still loading: no status parses from it, no "ok".)"""
+    result = run([QUICKSHELL, 'ipc', '--pid', str(pid), 'call', 'cameraBubble', '--', function, *args], timeout=timeout)
+    if result is None or result.returncode:
+        return None
+    return result.stdout.strip()
+
+
+def bubble_state(pid):
+    answer = ipc(pid, 'status')
+    try:
+        value = json.loads(answer) if answer else None
+    except ValueError:
+        value = None
+    return value if isinstance(value, dict) else None
+
+
+CHILDREN = {}
+
+
+def end(pid):
+    """SIGKILL by pid (never Quickshell's own exit, which can crash and relaunch a config), then wait
+    until it is gone."""
+    if not quickshell_process(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        child = CHILDREN.get(pid)
+        if child is not None and child.poll() is not None:
+            return
+        if not alive(pid):
+            return
+        time.sleep(0.02)
+
+
+def launch(request):
+    """Start an instance: through uwsm-app, so it lives in its own app scope; what it shows goes in
+    its environment (uwsm's app daemon logs every argv)."""
+    environment = child_env({'GOOSE_CAMERA_BUBBLE': json.dumps(request, separators=(',', ':'))})
+    try:
+        child = subprocess.Popen([UWSM_APP, '--', QUICKSHELL, '--no-duplicate', '--path', str(CONFIG)],
+                                 env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    except OSError as error:
+        raise WebcamError(NOT_STARTED) from error
+    CHILDREN[child.pid] = child
+    return child
+
+
+def registered(child, timeout=None):
+    """The new instance's pid once Quickshell lists it; None when its launch ended first or the time
+    (REGISTER_SECONDS) ran out. A launch that still runs then (uwsm-app may wait 15 s for its daemon)
+    is ended with its whole process group, so no bubble turns up later that nothing answers for."""
+    deadline = time.monotonic() + (REGISTER_SECONDS if timeout is None else timeout)
+    while True:
+        pids = instances()
+        if pids:
+            return pids[0]
+        if child.poll() is not None:
+            return None
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(POLL)
+    try:
+        # Its own session and process group (start_new_session): uwsm-app, or the Quickshell it
+        # became. Not reaped yet, so the group's id is still this launch's.
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        child.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    return None
+
+
+def settle(pid, token, request, timeout=None):
+    """The bubble's state once its camera runs or failed, or when the time (CAMERA_SECONDS) is up;
+    None when it doesn't answer, at once when the instance has ended."""
+    deadline = time.monotonic() + (CAMERA_SECONDS if timeout is None else timeout)
+    configured = False
+    while True:
+        state = bubble_state(pid)
+        if state is None and not quickshell_process(pid):
+            return None
+        if state is not None and state.get('token') != token and not configured:
+            # The environment did not reach it (a service-type launch): give it the request directly.
+            ipc(pid, 'configure', json.dumps(request, separators=(',', ':')))
+            configured = True
+            continue
+        if state is not None and state.get('phase') in ('active', 'error'):
+            return state
+        if time.monotonic() >= deadline:
+            return state
+        time.sleep(POLL)
+
+
+def showing():
+    """(pids, state, instance) of the bubble now; it shows while its camera opens or runs."""
+    pids = instances()
+    if pids is None:
+        raise WebcamError(UNLISTED)
+    state = bubble_state(pids[0]) if pids else None
+    return pids, state, read_instance()
+
+
+def is_showing(pids, state, instance):
+    if not pids:
+        return False
+    if state is None:
+        return True              # alive but not answering: hide ends it
+    return state.get('phase') in SHOWING and state.get('token') == instance.get('token')
+
+
+def error_text(code, kind):
+    text = ERRORS.get(code, ERRORS['failed'])
+    return text[kind] if isinstance(text, dict) else text
+
+
+# ---- Actions
+
+def show(device=None, monitor=None, corner=None, size=None, keep_place=False):
+    """Show the bubble, or move the one that shows. keep_place: stay on its screen and region. The
+    camera, corner and size asked for are remembered once the bubble shows with them; another camera
+    is made ready before the bubble that shows ends, so one that can't start leaves that bubble (and
+    the settings) as they were."""
+    with locked():
+        saved = load_settings()
+        asked = {'device': device, 'corner': corner, 'size': size}
+        settings = dict(saved, **{key: value for key, value in asked.items() if value is not None})
+        pids, state, instance = showing()
+        screens = monitors()
+        names = {screen['name'] for screen in screens}
+        shows = is_showing(pids, state, instance)
+        if monitor is None and keep_place and shows and instance.get('monitor') in names:
+            place = instance['monitor'], instance.get('area')
+        else:
+            place = target(screens, monitor)
+        kind = settings['device']
+        request = instance.get('request') if isinstance(instance.get('request'), dict) else None
+        if shows and state is not None and request and request.get('kind') == kind:
+            moved = dict(request, monitor=place[0], area=place[1], corner=settings['corner'], size=settings['size'])
+            if ipc(pids[0], 'configure', json.dumps(moved, separators=(',', ':'))) == 'ok':
+                write_instance(dict(instance, request=moved, monitor=place[0], area=place[1]))
+                remember(saved, settings)
+                return publish(True, kind, moved['device'], place[0], settings)
+        try:
+            camera = prepare(kind, instance)
+        except WebcamError as error:
+            if shows:
+                raise                    # the bubble that shows keeps showing
+            for pid in pids:
+                end(pid)
+            # Nothing shows: a phone camera an earlier bubble had turned on goes off again.
+            release_phone(instance)
+            clear_instance()
+            publish(False, kind, None, place[0], settings, str(error))
+            raise
+        for pid in pids:
+            end(pid)
+        if instance.get('kind') == 'phone' and kind != 'phone':
+            release_phone(instance)
+        clear_instance()
+        state = start(kind, place, settings, camera)
+        remember(saved, settings)
+        return state
+
+
+def remember(saved, settings):
+    """Keep the camera, corner and size of a showing that worked."""
+    if settings != saved:
+        save_settings(settings)
+
+
+def prepare(kind, previous):
+    """The camera a new instance opens, ready before any instance ends: (device node, card name,
+    mirrored, claimed). claimed: the phone camera is this bubble's to turn off again, because it
+    turned it on (or the bubble it replaces had)."""
+    if kind == 'phone':
+        path, facing, already = phone_camera_on()
+        claimed = not already or (previous.get('kind') == 'phone' and previous.get('phone_claimed') is True)
+        return path, PHONE_LABEL, facing != 'back', claimed
+    path, label = laptop_camera()
+    if path is None:
+        raise WebcamError(ERRORS['missing']['laptop'])
+    return path, label, True, False
+
+
+def start(kind, place, settings, camera):
+    """A new instance for `kind` at `place` with the prepared camera, once its camera runs (or the
+    time to tell is up). A failure has cleaned up after itself when it raises: the phone camera it
+    claimed is off again and the status says why (on screen, the bubble's own pill says it when its
+    camera failed)."""
+    path, label, mirror, claimed = camera
+    token = secrets.token_hex(16)
+    request = {'version': 1, 'kind': kind, 'device': path, 'label': label, 'mirror': mirror,
+               'monitor': place[0], 'corner': settings['corner'], 'size': settings['size'],
+               'area': place[1], 'token': token}
+    current = {'token': token, 'kind': kind, 'path': path, 'monitor': place[0], 'area': place[1],
+               'phone_claimed': claimed, 'request': request}
+
+    def abandon():
+        release_phone(current)
+        clear_instance()
+        publish(False, kind, path, place[0], settings, NOT_STARTED)
+        return WebcamError(NOT_STARTED)
+
+    # Written first: the bubble may report (with this token) before this call returns.
+    write_instance(current)
+    try:
+        child = launch(request)
+    except WebcamError:
+        raise abandon() from None
+    pid = registered(child)
+    if pid is None:
+        for stray in instances() or []:
+            end(stray)
+        raise abandon()
+    state = settle(pid, token, request)
+    if state is None and not quickshell_process(pid):
+        # It ended before its camera ran: a crash, or a config that didn't load.
+        raise abandon()
+    if state is not None and state.get('phase') == 'error':
+        # Its pill says so on screen; it reports and ends itself once the pill is gone.
+        message = error_text(state.get('error'), kind)
+        publish(False, kind, path, place[0], settings, message)
+        raise WebcamError(message, shown=True)
+    return publish(True, kind, path, place[0], settings)
+
+
+def hide(error=None, token=None, fade=True):
+    """Hide the bubble: its camera stops, the circle fades, the instance ends. With a token, only
+    the bubble that has it."""
+    settings = load_settings()
+    with locked():
+        instance = read_instance()
+        if token is not None and instance.get('token') != token:
+            return None
+        pids = instances()
+        if pids is None:
+            raise WebcamError(UNLISTED)
+        if fade:
+            for pid in pids:
+                ipc(pid, 'hide', timeout=2)
+            if pids:
+                time.sleep(HIDE_FADE)
+        for pid in pids:
+            end(pid)
+        release_phone(instance)
+        clear_instance()
+        kind = instance.get('kind') if instance.get('kind') in DEVICES else settings['device']
+        return publish(False, kind, instance.get('path'), instance.get('monitor'), settings, error)
+
+
+def toggle(**asked):
+    with locked():
+        if is_showing(*showing()):
+            return hide()
+        return show(**asked)
+
+
+def report(code, token):
+    """The bubble gave up (it showed its pill, or lost its screen): say why and end it."""
+    if code not in ERRORS or not TOKEN.match(token):
+        return 2
+    instance = read_instance()
+    kind = instance.get('kind') if instance.get('kind') in DEVICES else load_settings()['device']
+    hide(error=error_text(code, kind), token=token, fade=False)
+    return 0
+
+
+def follow(token):
+    """A screen recording started while the bubble shows: move it to that screen, into the region."""
+    if not TOKEN.match(token):
+        return 2
+    settings = load_settings()
+    with locked():
+        instance = read_instance()
+        request = instance.get('request')
+        if instance.get('token') != token or not isinstance(request, dict):
+            return 0
+        pids = instances()
+        if pids is None:
+            raise WebcamError(UNLISTED)
+        if not pids:
+            return 0
+        place = recording_target(monitors())
+        if place is None:
+            return 0
+        moved = dict(request, monitor=place[0], area=place[1])
+        if ipc(pids[0], 'configure', json.dumps(moved, separators=(',', ':'))) == 'ok':
+            write_instance(dict(instance, request=moved, monitor=place[0], area=place[1]))
+            publish(True, instance.get('kind', settings['device']), request.get('device'), place[0], settings)
+    return 0
+
+
+def status():
+    """The status file's state, set right first when it says the bubble shows but none runs (as
+    Quickshell lists them: a listing that failed changes nothing)."""
+    settings = load_settings()
+    state = read_status()
+    if state is None:
+        state = status_object(False, settings['device'], None, '', settings, None)
+    if state['visible']:
+        with locked(wait=False) as mine:
+            if mine and instances() == []:
+                instance = read_instance()
+                release_phone(instance)
+                clear_instance()
+                state = publish(False, state['device'], state['path'], state['monitor'], settings, UNEXPECTED)
+    return state
+
+
+def watch(pid, token):
+    """`_watch PID TOKEN`, which the bubble starts as it starts (detached, in its own scope): wait for
+    that instance to end, then tell gone()."""
+    if not re.fullmatch(r'[1-9]\d{0,9}', pid) or not TOKEN.match(token):
+        return 2
+    pid = int(pid)
+    try:
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        handle = None                    # it has ended already
+    except OSError:
+        handle = -1                      # no pidfd here: look once a second
+    try:
+        if handle is not None and quickshell_process(pid):
+            if handle >= 0:
+                select.select([handle], [], [])     # readable once it has ended
+            else:
+                while quickshell_process(pid):
+                    time.sleep(1)
+    finally:
+        if handle is not None and handle >= 0:
+            os.close(handle)
+    return gone(token)
+
+
+def gone(token):
+    """The bubble with `token` has ended. Unless that was on purpose (hide, a restart or a report
+    replaced or removed its token under the lock first), the status turns off and says so."""
+    with locked(seconds=WATCH_LOCK_SECONDS):
+        instance = read_instance()
+        if instance.get('token') != token:
+            return 0
+        pids = instances()
+        if any((bubble_state(pid) or {}).get('token') == token for pid in pids or []):
+            return 0                     # it still runs (that pid was another process)
+        release_phone(instance)
+        clear_instance()
+        settings = load_settings()
+        kind = instance.get('kind') if instance.get('kind') in DEVICES else settings['device']
+        publish(False, kind, instance.get('path'), instance.get('monitor'), settings, UNEXPECTED)
+    notify(UNEXPECTED)
+    return 0
+
+
+def describe(state):
+    """One line: "Camera bubble on · Laptop camera · HDMI-A-1 · Bottom right · Medium", or off (and why)."""
+    if state['visible']:
+        parts = ('Camera bubble on', DEVICE_LABELS[state['device']], state['monitor'],
+                 CORNER_LABELS[state['corner']], SIZE_LABELS[state['size']])
+        return ' · '.join(part for part in parts if part)
+    return 'Camera bubble off' + (' · ' + state['error'] if state.get('error') else '')
+
+
+# ---- Menu
+
+def choose(labels, prompt, *, icons=None, glyph='webcam', meta=None, message=None, current=None):
+    """The chosen row's index on the palette (goose-pick), or None."""
+    rows = labels if icons is None else [label + '\0icon\x1f' + icon for label, icon in zip(labels, icons)]
+    argv = [str(GOOSE_PICK), '--dmenu', '--index', '--only-match', '--prompt=' + prompt, '--goose-icon=' + glyph]
+    if meta:
+        argv.append('--goose-meta=' + meta)
+    if message:
+        argv.append('--mesg=' + message)
+    if current is not None:
+        argv.append('--goose-selected=%d' % current)
+    result = run(argv, timeout=300, input='\n'.join(rows) + '\n')
+    if result is None or result.returncode or not re.fullmatch(r'\d{1,3}', result.stdout.strip()):
+        return None
+    index = int(result.stdout.strip())
+    return index if index < len(labels) else None
+
+
+def phone_name():
+    device = phone_status().get('device')
+    name = device.get('name') if isinstance(device, dict) else None
+    return re.sub(r'[\x00-\x1f\x7f]', ' ', name).strip()[:40] if isinstance(name, str) else ''
+
+
+def menu():
+    while True:
+        settings = load_settings()
+        state = status()
+        visible = state['visible']
+        instance = read_instance() if visible else {}
+        screens = []
+        if visible:
+            try:
+                screens = monitors()
+            except WebcamError:
+                screens = []
+        labels = ['Hide the camera bubble' if visible else 'Show the camera bubble',
+                  'Camera: ' + DEVICE_LABELS[settings['device']],
+                  'Position: ' + CORNER_LABELS[settings['corner']],
+                  'Size: ' + SIZE_LABELS[settings['size']]]
+        icons = ['eye-off' if visible else 'eye', 'smartphone' if settings['device'] == 'phone' else 'webcam',
+                 'move', 'maximize-2']
+        if visible and len(screens) > 1:
+            labels.append('Screen: ' + state['monitor'])
+            icons.append('monitor')
+        choice = choose(labels, 'Camera bubble: ', icons=icons, meta=': ', message=describe(state))
+        if choice is None:
+            return
+        if choice == 0:
+            if visible:
+                hide()
+            else:
+                show()
+            return
+        if choice == 1:
+            name = phone_name()
+            picked = choose(['Laptop camera · Used by one app at a time',
+                             'Phone camera' + (' · ' + name if name else '')],
+                            'Camera: ', meta=' · ', current=DEVICES.index(settings['device']))
+            if picked is not None and DEVICES[picked] != settings['device']:
+                if visible:
+                    show(device=DEVICES[picked], keep_place=True)
+                else:
+                    save_settings(dict(settings, device=DEVICES[picked]))
+        elif choice == 2:
+            picked = choose([CORNER_LABELS[corner] for corner in CORNERS], 'Position: ',
+                            current=CORNERS.index(settings['corner']))
+            if picked is not None and CORNERS[picked] != settings['corner']:
+                if visible:
+                    show(corner=CORNERS[picked], keep_place=True)
+                else:
+                    save_settings(dict(settings, corner=CORNERS[picked]))
+        elif choice == 3:
+            picked = choose([SIZE_LABELS[size] for size in SIZES], 'Size: ', current=SIZES.index(settings['size']))
+            if picked is not None and SIZES[picked] != settings['size']:
+                if visible:
+                    show(size=SIZES[picked], keep_place=True)
+                else:
+                    save_settings(dict(settings, size=SIZES[picked]))
+        elif choice == 4:
+            names = [screen['name'] for screen in screens]
+            picked = choose([screen['name'] + (' · ' + screen['description'] if screen['description'] else '')
+                             for screen in screens], 'Screen: ', meta=' · ',
+                            current=names.index(state['monitor']) if state['monitor'] in names else None)
+            if picked is not None and names[picked] != state['monitor']:
+                show(monitor=names[picked])
+
+
+# ---- Command line
+
+def arguments():
+    parser = argparse.ArgumentParser(prog='desktop-webcam', description=__doc__.split('\n\n')[0])
+    parser.add_argument('action', choices=('on', 'off', 'toggle', 'menu', 'status'))
+    parser.add_argument('--json', action='store_true', help='status: print the state as JSON')
+    parser.add_argument('--device', choices=DEVICES, help='on, toggle: the laptop or the phone camera (remembered)')
+    parser.add_argument('--monitor', metavar='NAME', help='on, toggle: the screen, for this showing only')
+    parser.add_argument('--corner', choices=CORNERS, help='on, toggle: bottom or top, right or left (remembered)')
+    parser.add_argument('--size', choices=SIZES, help='on, toggle: small, medium or large (remembered)')
+    return parser
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ('_report', '_follow', '_watch'):
+        try:
+            if argv[0] == '_report' and len(argv) == 3:
+                return report(argv[1], argv[2])
+            if argv[0] == '_follow' and len(argv) == 2:
+                return follow(argv[1])
+            if argv[0] == '_watch' and len(argv) == 3:
+                return watch(argv[1], argv[2])
+            return 2
+        except (WebcamError, OSError) as error:
+            print('Camera bubble: ' + (str(error) if isinstance(error, WebcamError) else "its state couldn't be written."),
+                  file=sys.stderr)
+            return 1
+    parser = arguments()
+    args = parser.parse_args(argv)
+    placement = {'device': args.device, 'monitor': args.monitor, 'corner': args.corner, 'size': args.size}
+    if args.json and args.action != 'status':
+        parser.error('--json goes with status')
+    if args.action not in ('on', 'toggle') and any(value is not None for value in placement.values()):
+        parser.error('--device, --monitor, --corner and --size go with on and toggle')
+    if args.monitor is not None and not MONITOR_NAME.match(args.monitor):
+        parser.error('--monitor takes a screen name such as HDMI-A-1')
+    try:
+        if args.action == 'status':
+            state = status()
+            print(json.dumps(state) if args.json else describe(state))
+        elif args.action == 'on':
+            show(**placement)
+        elif args.action == 'off':
+            hide()
+        elif args.action == 'toggle':
+            toggle(**placement)
+        else:
+            menu()
+        return 0
+    except (WebcamError, OSError) as error:
+        message = str(error) if isinstance(error, WebcamError) else "The camera bubble's state couldn't be written."
+        print('Camera bubble: ' + message, file=sys.stderr)
+        if args.action != 'status' and not getattr(error, 'shown', False):
+            notify(message)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

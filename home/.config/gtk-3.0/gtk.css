@@ -1,0 +1,13 @@
+
+/* GoOSe shared desktop styles. */
+
+/* GTK 3 application windows in the kit's colours. Optional: delete this one line to turn it off. */
+@import url("../goose/gtk3-windows.css");
+@import url("../goose/gtk-tooltips.css");
+@import url("../goose/thunar.css");
+
+/* Every GTK 3 dialog: Thunar's own, the portal file chooser, message boxes. */
+@import url("../goose/gtk3-dialogs.css");
+
+/* Shared native context menus. */
+@import url("../goose/gtk3-menus.css");

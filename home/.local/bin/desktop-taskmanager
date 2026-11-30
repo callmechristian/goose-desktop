@@ -1,0 +1,49 @@
+#!/usr/bin/python3 -I
+"""Open or focus the single GoOSe Task Manager window: desktop-taskmanager [--page NAME].
+
+NAME is apps, processes, startup, services, performance, cpu, memory, gpu, disk or network. With a
+page, an open window is sent there (quickshell ipc --pid: taskmanager show NAME) and focused, and a new
+one starts on it (GOOSE_TASKMANAGER_PAGE, which main.qml reads). Without one, an open window is just
+focused. Nothing else is accepted."""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+CONFIG=Path.home()/'.local/lib/goose-taskmanager/main.qml'
+PAGES=frozenset({'apps','processes','startup','services','performance','cpu','memory','gpu','disk','network'})
+def page_argument(args):
+ page=None
+ i=0
+ while i<len(args):
+  arg=args[i]
+  if arg=='--page' and i+1<len(args) and page is None:
+   page=args[i+1];i+=2
+  elif arg.startswith('--page=') and page is None:
+   page=arg[len('--page='):];i+=1
+  else:
+   sys.exit('usage: desktop-taskmanager [--page '+'|'.join(sorted(PAGES))+']')
+ if page is not None and page not in PAGES:
+  sys.exit('desktop-taskmanager: unknown page '+repr(page[:40])+'; choose one of '+', '.join(sorted(PAGES)))
+ return page
+def show_page(page,pid):
+ # Addressed by the window's pid, never --path (Quickshell's by-path index can name another config's instance),
+ # and `--` keeps Quickshell's own `ipc show` subcommand from swallowing the function name.
+ # An open window that is older than this file has no `show` handler: the call fails and the window is only focused.
+ if type(pid) is not int or pid<=0:return
+ try:subprocess.run(['quickshell','ipc','--pid',str(pid),'call','taskmanager','--','show',page],capture_output=True,text=True,timeout=3)
+ except (OSError,subprocess.SubprocessError):pass
+page=page_argument(sys.argv[1:])
+try:
+ clients=json.loads(subprocess.check_output(['hyprctl','clients','-j'],text=True,timeout=3))
+ for client in clients:
+  if 'goose-taskmanager' in (client.get('class'),client.get('initialClass')) and client.get('mapped') and re.fullmatch(r'0x[0-9a-fA-F]+',client.get('address','')):
+   if page:show_page(page,client.get('pid'))
+   result=subprocess.run(['hyprctl','dispatch','hl.dsp.focus({window="address:'+client['address']+'"})'],capture_output=True,text=True,timeout=3)
+   if result.returncode==0:sys.exit(0)
+except (OSError,ValueError,subprocess.SubprocessError):pass
+env=dict(os.environ)
+if page:env['GOOSE_TASKMANAGER_PAGE']=page
+else:env.pop('GOOSE_TASKMANAGER_PAGE',None)
+sys.exit(subprocess.call(['quickshell','--no-duplicate','--daemonize','--path',str(CONFIG)],env=env))

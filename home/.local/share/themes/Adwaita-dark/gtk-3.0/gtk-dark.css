@@ -1,0 +1,2 @@
+/* GTK 3 falls back to light Adwaita when no theme called Adwaita-dark is installed; this one pulls in GTK's own dark variant. */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained-dark.css");

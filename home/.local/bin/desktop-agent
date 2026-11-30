@@ -1,0 +1,533 @@
+#!/usr/bin/python3 -I
+"""Open the GoOSe chat sidebar, optionally at a saved conversation or at the character picker,
+or stop GoOSe's own voice (stop-speech; with --all, desktop speech and its queue too, and an
+answer to a voice question that GoOSe is still working on)."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid())
+QUICKSHELL = "/usr/bin/quickshell"
+CHAT_CONFIG = HOME / "goose-agent/ui/main.qml"
+GOOSE_CLIENT = HOME / "goose-agent/client.py"
+DESKTOP_SPEECH = HOME / ".local/bin/desktop-speech"
+# The agent UI's answers to its stopSpeech IPC function (see stop_speech), in the order the
+# strongest one is reported when more than one instance answers.
+STOP_ANSWERS = ("stopping", "unavailable", "idle")
+# GoOSe's own voice (the agent's converted voice, which desktop speech doesn't own), read as the
+# shell (DesktopUtilitiesModel) and live talk read it: busy while a busy phase is fresh, 2.5 s for
+# "speaking" (rewritten 25 times a second while it plays), 300 s for the preparing stages (written
+# once a stage); a status from the future counts no longer than a fresh one. A missing, unsafe or
+# invalid status is no speech.
+GOOSE_SPEECH_STATUS = RUNTIME / "goose-rvc/status.json"
+GOOSE_BUSY = {"queued", "synthesizing", "converting", "speaking"}
+GOOSE_SPEAKING_STALE = 2.5
+GOOSE_WORKING_STALE = 300
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+# The notification when GoOSe's voice can't be stopped. The dock's Stop, Super+Ctrl+Esc, the speech
+# menu's Stop and the launcher all run stop-speech --all, so only this command sends it.
+STILL_SPEAKING = ("Couldn't stop GoOSe's voice", "Open GoOSe and stop it there, or wait for it to finish.")
+# One stop-speech at a time stops GoOSe's voice: each can take about 15 s when the agent UI and the
+# service don't answer. A Stop pressed again meanwhile leaves that voice to the stop on its way (no
+# second notification) and still stops desktop speech. A private lock file, held while it stops.
+STOP_LOCK = RUNTIME / "desktop-agent-stop-speech.lock"
+# GoOSe at work on a question asked by voice (the agent service's goose-voice-reply/status.json), read as
+# the shell reads it: pending while it says thinking or preparing, was written less than 5 s ago (the
+# service rewrites it every second; one from the future counts no longer than a fresh one) and the
+# question is under 5 minutes old. Stop cancels that answer too, so nothing is spoken after it; with
+# nothing pending the service is not asked.
+VOICE_REPLY_STATUS = RUNTIME / "goose-voice-reply/status.json"
+VOICE_REPLY_PENDING = {"thinking", "preparing"}
+VOICE_REPLY_STALE = 5
+VOICE_REPLY_LIMIT = 300
+# GoOSe opens on the conversation the last voice question went to, when that was less than this long
+# ago (the service decides: voice_recent) and the agent UI had to be started for it.
+VOICE_RECENT_SECONDS = 600
+# Selecting that conversation in an agent UI that has just started: the UI keeps a select made before it has
+# connected to the agent service and reports it as requestedSelection (an older UI dropped it), so the select
+# is repeated until the UI says it shows, or is on its way to, the conversation.
+OPEN_TRIES = 5
+OPEN_SETTLE = 4
+OPEN_PAUSE = .1
+
+
+def capture_context():
+    """Capture metadata before the sidebar takes focus; text and images stay opt-in. Returns
+    (pid, context): the agent UI that answered its state call (None when none did), and the
+    context to send it (None when there is none: the sidebar is shown already, or nothing was
+    captured)."""
+    pid = None
+    try:
+        outcome, pid, answer = call_agent("state", attempts=1, timeout=2)
+        state = json.loads(answer) if outcome == "ok" else None
+        if not isinstance(state, dict) or state.get("visible"):
+            return pid, None
+        # Isolate the bounded local socket request so a stalled backend cannot
+        # hold up the global shortcut or leak context into command arguments.
+        query = {"method": "intelligence", "params": {"action": "context_capture", "kind": "active"}}
+        result = subprocess.run(["/usr/bin/python3", str(GOOSE_CLIENT), "_request"],
+                                input=json.dumps(query), capture_output=True, text=True, timeout=4)
+        value = json.loads(result.stdout)
+        if result.returncode == 0 and isinstance(value, dict) and value.get("type") == "active_window":
+            return pid, {"packet": value, "conversation": state.get("selected", "")}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return pid, None
+
+
+def send_context(pid, context, conversation=None):
+    """Hands the captured context to the agent UI whose state it was captured from (its `context` IPC function), for
+    `conversation` when given (else the one that state named). An agent UI that is still settling on what it shows
+    (just started, or opening a conversation) keeps it until then. Best effort: GoOSe opens either way."""
+    if not context:
+        return
+    if conversation:
+        context = dict(context, conversation=conversation)
+    try:
+        subprocess.run([QUICKSHELL, "ipc", "--pid", str(pid), "call", "agent", "context", json.dumps(context)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def recent_voice_conversation(now=None):
+    """The conversation the last voice question went to, when that was less than VOICE_RECENT_SECONDS ago,
+    as the agent service says (client.py voice_recent): it knows the conversation can still take a message.
+    None when there is none or the service can't say: GoOSe then opens as it always did."""
+    try:
+        result = subprocess.run(["/usr/bin/python3", str(GOOSE_CLIENT), "voice_recent"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=2, check=False)
+        value = json.loads(result.stdout)
+        conversation, asked = value.get("conversation_id"), value.get("asked_at")
+        if (result.returncode == 0 and isinstance(conversation, str) and re.fullmatch(r"[0-9a-f]{32}", conversation)
+                and type(asked) in (int, float) and math.isfinite(asked)
+                and 0 <= (time.time() if now is None else now) - asked <= VOICE_RECENT_SECONDS):
+            return conversation
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def open_conversation(conversation, pid=None):
+    """Selects `conversation` in the agent UI and shows it (its `conversation` IPC function), for a UI that has
+    just started. That UI keeps a select made before it has connected to the agent service and says so in its
+    state (requestedSelection, or restoringSelection for a restored one); an older one dropped it. So the call is
+    repeated until its state says it shows (or is on its way to) the conversation, a few times at most. Returns False
+    when the agent UI could not be asked at all (nothing was shown); True once it is shown, whether or not the
+    selection took: GoOSe is on screen either way."""
+    shown = False
+    for attempt in range(OPEN_TRIES):
+        if attempt:
+            time.sleep(OPEN_PAUSE)
+        try:
+            outcome, pid, _ = call_agent("conversation", conversation, pid=pid)
+            if outcome != "ok":
+                return shown
+            shown = True
+            for _ in range(OPEN_SETTLE):
+                time.sleep(OPEN_PAUSE)
+                outcome, pid, answer = call_agent("state", pid=pid, attempts=1, timeout=2)
+                try:
+                    state = json.loads(answer) if outcome == "ok" else None
+                except ValueError:
+                    state = None
+                if isinstance(state, dict) and conversation in (state.get("selected"), state.get("requestedSelection"),
+                                                                 state.get("restoringSelection")):
+                    return True
+        except subprocess.TimeoutExpired:
+            if not shown:
+                raise                   # as for every other action: the agent UI could not be asked
+            return True                 # it is on screen; a slow answer does not take that back
+    return shown
+
+
+def conversation_known(conversation_id):
+    """False only when the running GoOSe service says the ID is unknown."""
+    sys.path.insert(0, str(HOME / "goose-agent"))
+    try:
+        from client import request
+        return bool(request("has", {"id": conversation_id})["known"])
+    except (ImportError, OSError, RuntimeError, KeyError, TypeError, ValueError):
+        return True
+
+
+def notify(message):
+    print(message, file=sys.stderr)
+    try:
+        subprocess.run(["/usr/bin/notify-send", "GoOSe", message],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def call_agent(function, *args, attempts=10, timeout=5, pid=None):
+    """Calls the agent UI's IPC function `function` with `args`, by pid (never `ipc --path`; see
+    agent_pids): first `pid` when given (the instance an earlier call reached), then whatever a
+    fresh listing shows on each attempt, retrying while a fresh instance starts (not listed yet,
+    exited after the listing, or its IPC target not up yet). A call that times out raises
+    subprocess.TimeoutExpired. Returns (outcome, pid, answer): "ok" with the pid that answered
+    and its answer, "missing" when that agent UI has no such function, else "failed"."""
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(.1)
+        for candidate in ([pid] if pid and not attempt else (agent_pids() or [])):
+            result = subprocess.run([QUICKSHELL, "ipc", "--pid", str(candidate), "call", "agent", function, *args],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=timeout, check=False)
+            # Quickshell 0.3 reports unknown targets and functions on stdout with status 0, and a
+            # pid without an instance ("No instance found for pid N") with a failure status.
+            answer = result.stdout.strip()
+            if result.returncode == 0 and answer.lower() == "function not found.":
+                return "missing", candidate, ""
+            if result.returncode == 0 and answer.lower() != "target not found.":
+                return "ok", candidate, answer
+    return "failed", None, ""
+
+
+def agent_pids():
+    """The pids of the running agent UI: the Quickshell instances whose config file is exactly
+    CHAT_CONFIG (symlinks resolved) in `quickshell list --all --json`. Quickshell's own lookup by
+    path (`ipc --path`, `list --path`) goes through an index that can name another config's
+    instance, so it is not used. [] when none runs, None when that can't be told."""
+    try:
+        result = subprocess.run([QUICKSHELL, "list", "--all", "--json"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=3, check=False)
+    except FileNotFoundError:
+        return []                       # no Quickshell, so no agent UI either
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # With nothing running, Quickshell 0.3 says so in text (exit 0) instead of printing [].
+    if "No running instances" in result.stdout + result.stderr:
+        return []
+    try:
+        listed = json.loads(result.stdout) if result.returncode == 0 else None
+    except ValueError:
+        return None
+    if not isinstance(listed, list):
+        return None
+    wanted = os.path.realpath(CHAT_CONFIG)
+    # A pid below 1 is never kept: it can't name one instance.
+    return [item["pid"] for item in listed
+            if isinstance(item, dict) and type(item.get("pid")) is int and item["pid"] > 0
+            and isinstance(item.get("config_path"), str) and os.path.isabs(item["config_path"])
+            and os.path.realpath(item["config_path"]) == wanted]
+
+
+def ask_agent_ui():
+    """Asks every running agent UI, by pid, to stop GoOSe's voice through its stopSpeech IPC
+    function. Returns its strongest answer ("stopping": asked, or already on its way; "idle": it
+    knows no job; "unavailable": it is disconnected from the agent service; "" when no agent UI
+    answered) and what went wrong on the way."""
+    pids = agent_pids()
+    if pids is None:
+        return "", ["quickshell list failed"]
+    answers, failures = [], []
+    for pid in pids:
+        try:
+            result = subprocess.run([QUICKSHELL, "ipc", "--pid", str(pid), "call", "agent", "stopSpeech"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=3, check=False)
+        except subprocess.TimeoutExpired:
+            failures.append("the agent UI didn't answer in 3 s")
+            continue
+        except (OSError, subprocess.SubprocessError) as error:
+            failures.append(str(error) or "the call failed")
+            continue
+        reply = result.stdout.strip()
+        if reply.startswith("No instance found"):
+            continue                    # it exited after the listing: there is no agent UI to ask
+        if result.returncode == 0 and reply in STOP_ANSWERS:
+            answers.append(reply)
+        else:
+            # An agent UI from before stopSpeech answers "Function not found." (exit 0).
+            failures.append("the agent UI answered: " + reply.splitlines()[0][:80].rstrip(".")
+                            if reply else "the agent UI call ended with status %d" % result.returncode)
+    return next((value for value in STOP_ANSWERS if value in answers), ""), failures
+
+
+def read_private_status(path):
+    """A runtime status as its writer left it: a private regular file of at most 16 KiB of JSON that holds
+    an object. None when it is missing, unsafe (a link, another owner, shared, linked twice, too big) or invalid."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size > 16384):
+                return None
+            value = json.loads(handle.read(16385))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def goose_voice_job(now=None):
+    """GoOSe's own voice as its status file reports it (see GOOSE_SPEECH_STATUS): (busy, job_id),
+    where job_id is the busy job's id when the status names a valid one, else ""."""
+    value = read_private_status(GOOSE_SPEECH_STATUS)
+    if value is None or value.get("route") != "goose_rvc" or value.get("phase") not in GOOSE_BUSY:
+        return False, ""
+    updated = value.get("updated")
+    if type(updated) not in (int, float) or not math.isfinite(updated):
+        return False, ""
+    limit = GOOSE_SPEAKING_STALE if value["phase"] == "speaking" else GOOSE_WORKING_STALE
+    if abs((time.time() if now is None else now) - updated) > limit:
+        return False, ""
+    job = value.get("job_id")
+    return True, job if isinstance(job, str) and JOB_ID.fullmatch(job) else ""
+
+
+def voice_reply_pending(now=None):
+    """Whether GoOSe is working on a question asked by voice, or arranging its spoken answer, as the agent
+    service's status says (see VOICE_REPLY_STATUS). A missing, unsafe or invalid status is nothing pending."""
+    value = read_private_status(VOICE_REPLY_STATUS)
+    if value is None or value.get("version") != 1 or value.get("phase") not in VOICE_REPLY_PENDING:
+        return False
+    updated, since = value.get("updated"), value.get("since")
+    if (type(updated) not in (int, float) or type(since) not in (int, float)
+            or not math.isfinite(updated) or not math.isfinite(since)):
+        return False
+    now = time.time() if now is None else now
+    return abs(now - updated) <= VOICE_REPLY_STALE and now - since <= VOICE_REPLY_LIMIT
+
+
+def cancel_pending_voice_reply():
+    """Stop means quiet also while GoOSe is still thinking: asks the agent service (client.py
+    voice_reply_cancel) to drop the spoken answer to any voice question it has not answered yet, so nothing is
+    spoken after the Stop. The answers still arrive as text. The service is asked only while its status shows
+    one pending, so a Stop with nothing pending changes nothing. Returns (cancelled, problem): how many
+    questions it dropped, and what went wrong, else ""."""
+    if not voice_reply_pending():
+        return 0, ""
+    try:
+        result = subprocess.run(["/usr/bin/python3", str(GOOSE_CLIENT), "voice_reply_cancel"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=3, check=False)
+    except subprocess.TimeoutExpired:
+        return 0, "the agent service didn't answer in 3 s"
+    except (OSError, subprocess.SubprocessError) as error:
+        return 0, str(error) or "the agent service couldn't be asked"
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        value = None
+    if result.returncode == 0 and isinstance(value, dict) and value.get("ok") is True:
+        cancelled = value.get("cancelled")
+        return (cancelled if type(cancelled) is int and cancelled > 0 else 0), ""
+    error = value.get("error") if isinstance(value, dict) else None
+    return 0, "the agent service answered: " + (str(error)[:120] if error else "status %d" % result.returncode)
+
+
+def ask_agent_service(job):
+    """Asks the agent service to stop GoOSe's job `job` (client.py voice_profile_stop), for when the
+    agent UI can't. Returns "" when it confirmed, else what went wrong."""
+    try:
+        result = subprocess.run(["/usr/bin/python3", str(GOOSE_CLIENT), "voice_profile_stop",
+                                 json.dumps({"job_id": job})], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=3, check=False)
+    except subprocess.TimeoutExpired:
+        return "the agent service didn't answer in 3 s"
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error) or "the agent service couldn't be asked"
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        value = None
+    if result.returncode == 0 and isinstance(value, dict) and value.get("ok") is True:
+        return ""
+    error = value.get("error") if isinstance(value, dict) else None
+    return "the agent service answered: " + (str(error)[:120] if error else "status %d" % result.returncode)
+
+
+def stop_goose_voice():
+    """Stops GoOSe's own voice: the agent UI first, then (when no agent UI answered "stopping" and
+    the status still shows a busy job) the agent service with that job's id. Returns ("stopping" |
+    "idle" | "unavailable", problems): "unavailable" only when the voice is still busy after both,
+    which is also when the notification (STILL_SPEAKING) goes out. Nothing is started for this: no
+    agent UI, no service."""
+    answer, problems = ask_agent_ui()
+    if answer == "stopping":
+        return "stopping", []
+    busy, job = goose_voice_job()
+    if not busy:
+        return "idle", []
+    if job:
+        problem = ask_agent_service(job)
+        if not problem:
+            return "stopping", []
+        problems.append(problem)
+    else:
+        problems.append("its status names no job to stop")
+    if not goose_voice_job()[0]:
+        return "idle", []
+    try:
+        subprocess.run(["/usr/bin/notify-send", "--app-name=GoOSe", "--icon=goose-agent", *STILL_SPEAKING],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unavailable", problems
+
+
+@contextlib.contextmanager
+def goose_voice_turn():
+    """Whether this stop-speech is the one to stop GoOSe's voice: False while another holds
+    STOP_LOCK, else True, with the lock held until the block ends. A lock that can't be used (no
+    runtime folder, a link, not a private regular file) never holds a stop back."""
+    try:
+        fd = os.open(STOP_LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        fd = None
+    first = True
+    if fd is not None:
+        try:
+            info = os.fstat(fd)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+                    and info.st_nlink == 1):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            first = False
+        except OSError:
+            pass
+    try:
+        yield first
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def stop_speech(everything=False):
+    """stop-speech: stops GoOSe's own voice (see stop_goose_voice) and prints what became of it:
+    "stopping", "idle" (nothing of GoOSe's own was playing or pending) or "unavailable" (it couldn't be
+    stopped and may go on; the notification says so). Before that it cancels the spoken answer to a
+    voice question GoOSe is still working on (cancel_pending_voice_reply), so nothing is spoken after
+    the Stop; that alone prints "stopping". While another stop-speech is stopping it (STOP_LOCK), that
+    one does, and this prints "stopping". With `everything` (--all: what the dock's Stop,
+    Super+Ctrl+Esc, the speech menu's Stop and the launcher run), it also stops desktop speech and
+    clears its queue (desktop-speech stop), at the same time. Status 1 when either couldn't be
+    stopped, or the pending answer couldn't be cancelled."""
+    desktop = None
+    problems = []
+    if everything:
+        try:
+            desktop = subprocess.Popen([str(DESKTOP_SPEECH), "stop"], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as error:
+            problems.append("Desktop speech didn't stop (%s)." % (error.strerror or error))
+    pending_problem = ""
+    with goose_voice_turn() as first:
+        if first:
+            # First the answer GoOSe has not spoken yet, so none starts while its voice is being stopped.
+            cancelled, pending_problem = cancel_pending_voice_reply()
+            answer, voice_problems = stop_goose_voice()
+            if cancelled and answer == "idle":
+                answer = "stopping"             # something was stopped: the pending answer
+        else:
+            answer, voice_problems = "stopping", []
+    print(answer)
+    if answer == "unavailable":
+        problems.insert(0, "GoOSe's voice didn't stop (%s)." % "; ".join(voice_problems))
+    if pending_problem:
+        problems.append("GoOSe's pending answer wasn't cancelled (%s)." % pending_problem)
+    if desktop is not None:
+        try:
+            output, _ = desktop.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            desktop.kill()
+            desktop.communicate()
+            problems.append("Desktop speech didn't stop (no answer in 5 s).")
+        else:
+            if desktop.returncode:
+                try:
+                    message = json.loads(output).get("message")
+                except (ValueError, AttributeError):
+                    message = None
+                problems.append("Desktop speech didn't stop (%s)." % (message or "status %d" % desktop.returncode))
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("toggle", "show", "hide", "conversation", "character", "stop-speech"),
+                        nargs="?", default="toggle")
+    parser.add_argument("id", nargs="?")
+    parser.add_argument("--all", action="store_true",
+                        help="with stop-speech: also stop desktop speech and clear its queue")
+    args = parser.parse_args(argv)
+    if args.action == "conversation":
+        if not isinstance(args.id, str) or not re.fullmatch(r"[0-9a-f]{32}", args.id):
+            parser.error("conversation requires a saved 32-character hex ID")
+    elif args.id is not None:
+        parser.error("this action does not take an ID")
+    if args.all and args.action != "stop-speech":
+        parser.error("--all goes with stop-speech")
+    if args.action == "stop-speech":
+        # Never starts the service or the agent UI; notifies only when GoOSe's voice goes on.
+        return stop_speech(everything=args.all)
+    try:
+        subprocess.run(["/usr/bin/systemctl", "--user", "start", "goose-agent.service"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        # Whether this opening has to start the agent UI (none runs; a listing that fails is not "none"):
+        # a fresh UI shows no conversation, so GoOSe then opens where the last voice question went.
+        starting = args.action in {"toggle", "show"} and agent_pids() == []
+        # Starts the agent UI unless it runs. Its config path only names what to run here: every
+        # call to it below goes by pid (call_agent).
+        subprocess.run([QUICKSHELL, "--no-duplicate", "--daemonize", "--path", str(CHAT_CONFIG)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        if args.action == "conversation" and not conversation_known(args.id):
+            notify("That conversation is not saved in GoOSe.")
+            return 1
+        if args.action == "character":
+            # Shows GoOSe at Voice & personality > Character. An agent UI from
+            # before that IPC function opens GoOSe and says where to look: its
+            # composer's "Voice & Personality" button.
+            outcome, pid, _ = call_agent("openCharacter")
+            if outcome == "missing" and call_agent("openWorkspace", pid=pid)[0] == "ok":
+                notify("To change the character, open Voice & Personality in GoOSe.")
+                return 0
+            if outcome == "ok":
+                return 0
+            notify("The GoOSe sidebar is unavailable. Check goose-agent.service.")
+            return 1
+        pid = None
+        context = None
+        opening = None
+        if args.action in {"toggle", "show"}:
+            pid, context = capture_context()
+            if starting:
+                opening = recent_voice_conversation()
+        if opening and open_conversation(opening, pid):
+            # For the conversation it opened, sent once the agent UI shows it or has it on its way (it keeps the
+            # context until it shows it): sent before, it could land on the latest conversation a fresh UI opens first.
+            send_context(pid, context, opening)
+            return 0
+        send_context(pid, context)
+        # "show" is also an ipc subcommand; Quickshell's argument parser can
+        # consume it as that parent command instead of calling our handler.
+        ipc_action = "openWorkspace" if args.action == "show" else args.action
+        if call_agent(ipc_action, *([] if args.id is None else [args.id]), pid=pid)[0] == "ok":
+            return 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    notify("The GoOSe sidebar is unavailable. Check goose-agent.service.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

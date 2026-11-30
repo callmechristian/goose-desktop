@@ -1,0 +1,3 @@
+#!/usr/bin/python3 -I
+import runpy
+runpy.run_path('/home/xhr1s/.local/lib/xhr1s-desktop/clipboard.py', run_name='__main__')

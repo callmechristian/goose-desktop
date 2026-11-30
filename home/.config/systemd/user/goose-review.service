@@ -1,0 +1,17 @@
+[Unit]
+Description=GoOSe nightly review: find, fix, prove and ship improvements
+# Not part of goose-agent.service on purpose: the review restarts that unit and must survive it.
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/goose-agent
+ExecStart=%h/goose-agent/.venv/bin/python -B -m goose_review run
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+KillMode=control-group
+StandardInput=null
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1

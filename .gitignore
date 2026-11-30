@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.before-*
+.validation*
+runtime-locks/
+projects.lock
+waypipe
+# build outputs (rebuilt by the build scripts next to their sources)
+*.so

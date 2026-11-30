@@ -1,0 +1,11 @@
+#!/bin/sh
+
+patched=/home/xhr1s/.local/opt/thunar-custom-icon/4.20.10/thunar
+case "$(pacman -Q thunar 2>/dev/null)" in
+  'thunar 4.20.10-1')
+    if [ -x "$patched" ]; then
+      exec "$patched" "$@"
+    fi
+    ;;
+esac
+exec /usr/bin/thunar "$@"

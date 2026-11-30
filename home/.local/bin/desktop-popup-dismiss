@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Cancel only user-owned native Fuzzel PIDs selected by compositor hit-testing."""
+
+import os
+from pathlib import Path
+import signal
+import sys
+
+
+def dismiss_pid(pid):
+    if type(pid) is not int or not 1 < pid <= 2147483647:
+        return False
+    descriptor = None
+    try:
+        # Bind the signal to this process lifetime, never a subsequently reused PID.
+        descriptor = os.pidfd_open(pid, 0)
+        process = Path("/proc") / str(pid)
+        if process.stat().st_uid != os.getuid():
+            return False
+        if os.readlink(process / "exe") != "/usr/bin/fuzzel":
+            return False
+        signal.pidfd_send_signal(descriptor, signal.SIGTERM, None, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def main(arguments):
+    if not arguments or len(arguments) > 16:
+        return 2
+    if any(not item.isascii() or not item.isdecimal() or len(item) > 10
+           for item in arguments):
+        return 2
+    pids = {int(item) for item in arguments}
+    if any(not 1 < pid <= 2147483647 for pid in pids):
+        return 2
+    for pid in pids:
+        dismiss_pid(pid)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

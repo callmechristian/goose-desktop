@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""A small controller for an already isolated mouse-capture source."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import re
+
+
+def popup(output: str, source: str) -> int:
+    if not re.fullmatch(r"0x[0-9a-fA-F]+", source):
+        raise RuntimeError("A native source window address is required")
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("A private user runtime directory is required")
+    fd = os.open(runtime / "desktop-mouse-release.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise RuntimeError("Invalid popup lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        environment = dict(os.environ, MOUSE_RELEASE_OUTPUT=output, MOUSE_RELEASE_SOURCE=source)
+        result = subprocess.run([
+            "/usr/bin/quickshell", "--no-duplicate", "--path",
+            "/home/xhr1s/.config/xhr1s-mouse-release/shell.qml",
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+           env=environment, check=False)
+        return result.returncode
+    finally:
+        os.close(fd)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--source", required=True)
+    args = parser.parse_args()
+    if not args.output or any(ord(c) < 32 for c in args.output):
+        parser.error("A monitor name is required")
+    try:
+        return popup(args.output, args.source)
+    except (OSError, RuntimeError):
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

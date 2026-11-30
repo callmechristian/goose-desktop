@@ -1,0 +1,508 @@
+#!/usr/bin/python3
+"""A bounded, on-demand, filename-only picker for the current user's home."""
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+
+BASE_EXCLUSIONS = frozenset({
+    "node_modules", "vendor", "__pycache__", "venv", "build", "dist",
+    "target", "CMakeFiles",
+})
+BASE_EXCLUDED_PATHS = (("archive",),)
+MAX_RESULTS = 20000
+MAX_VISITED = 100000
+MAX_SECONDS = 3.0
+MAX_DEPTH = 32
+MAX_PATH_BYTES = 4 * 1024 * 1024
+CONFIG_BYTES = 32768
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+REVEAL_SUFFIXES = frozenset({
+    ".desktop", ".appimage", ".sh", ".bash", ".zsh", ".fish", ".ksh",
+    ".csh", ".tcsh", ".py", ".pyw", ".pl", ".pm", ".rb", ".js",
+    ".mjs", ".cjs", ".lua", ".awk", ".run", ".bin", ".exe", ".bat",
+    ".cmd", ".ps1", ".jar", ".msi", ".com", ".lnk", ".url", ".webloc",
+})
+# The home folder's own entries are walked in this order, then the rest by name, so a scan's
+# limits fill with the user's own files before project trees: Super+Space lists the first 6000.
+PERSONAL_FOLDERS = ("Desktop", "Documents", "Downloads", "Notes", "Pictures", "Music",
+                    "Videos", "Public", "Templates")
+# The menus open on the resident palette (goose-pick; fuzzel itself when it is not running). A
+# result reads as Super+Space shows a file: its name, then its folder as a muted note (goose-pick
+# splits the row at the separator), with the glyph of its kind. The glyphs are goose-launcher's
+# (Search.js fileGlyph): a file looks the same in every list. Typed text matches the relative
+# path, as it did in fuzzel's list and does in Super+Space ("taxes/2025", "receipts/"): each row
+# carries it after a tab, the column fuzzel's --match-nth matches while --with-nth shows the first.
+GOOSE_PICK = "/home/xhr1s/.local/bin/goose-pick"
+ROW_SEPARATOR = "  ·  "
+PATH_COLUMNS = ("--with-nth=1", "--match-nth=2")
+SEARCH_GLYPH = "search"
+FILE_GLYPHS = {extension: glyph for glyph, extensions in (
+    ("file-image", "png jpg jpeg gif webp avif heic bmp svg tif tiff"),
+    ("file-archive", "zip tar gz tgz xz bz2 zst 7z rar deb rpm appimage"),
+    ("file-code", "py js mjs ts qml json toml yaml yml sh rs go c cc cpp h hpp css html htm lua java kt rb php sql"),
+    ("file-text", "md txt pdf doc docx odt rtf csv log"),
+    ("music", "mp3 flac ogg opus wav m4a aac"),
+    ("film", "mp4 mkv webm mov avi m4v")) for extension in extensions.split()}
+HOME_FOLDER_GLYPHS = {
+    "Desktop": "goose-folder-desktop", "Documents": "goose-folder-documents",
+    "Downloads": "goose-folder-download", "Music": "goose-folder-music", "Notes": "goose-folder-notes",
+    "Pictures": "goose-folder-pictures", "Projects": "goose-folder-projects",
+    "Public": "goose-folder-publicshare", "Videos": "goose-folder-videos",
+}
+
+
+class SearchError(Exception):
+    pass
+
+
+def safe_name(name):
+    """Keep one literal, unambiguous UTF-8 path on each Fuzzel input line."""
+    return bool(name) and all(
+        unicodedata.category(char)[0] != "C"
+        and unicodedata.category(char) not in {"Zl", "Zp"}
+        for char in name
+    )
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise SearchError("The search policy contains duplicate keys.")
+        result[key] = value
+    return result
+
+
+@dataclass(frozen=True)
+class Policy:
+    root: Path
+    excluded_dir_names: frozenset = BASE_EXCLUSIONS
+    excluded_paths: tuple = BASE_EXCLUDED_PATHS
+
+
+def load_policy(config_path=None, home=None):
+    # No alternate roots or CLI path arguments: the scope is always this home.
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir) if home is None else Path(home)
+    home = home.resolve(strict=True)
+    config_path = (
+        home / ".config/xhr1s-desktop/file-search.json"
+        if config_path is None else Path(config_path)
+    )
+    try:
+        # Nonblocking open lets fstat reject a FIFO without waiting for a writer.
+        fd = os.open(config_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return Policy(home)
+    except OSError as exc:
+        raise SearchError("The search policy could not be opened safely.") from exc
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or info.st_size > CONFIG_BYTES):
+            raise SearchError("The search policy must be a private, user-owned file (mode 600).")
+        raw = os.read(fd, CONFIG_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > CONFIG_BYTES:
+        raise SearchError("The search policy is too large.")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, UnicodeError) as exc:
+        raise SearchError("The search policy is not valid UTF-8 JSON.") from exc
+    if not isinstance(data, dict) or set(data) - {
+        "version", "root", "excluded_dir_names", "excluded_paths"
+    }:
+        raise SearchError("The search policy has unsupported fields.")
+    if type(data.get("version")) is not int or data["version"] != 1:
+        raise SearchError("The search policy must use version 1.")
+    if not isinstance(data.get("root"), str) or data["root"] != str(home):
+        raise SearchError("The search root must be the current user's absolute home path.")
+    names = data.get("excluded_dir_names", [])
+    if (not isinstance(names, list) or len(names) > 128
+            or any(not isinstance(name, str) or not safe_name(name)
+                   or name in {".", ".."} or "/" in name or len(name) > 255
+                   for name in names)):
+        raise SearchError("The excluded folder names are invalid.")
+    paths = data.get("excluded_paths", [])
+    if not isinstance(paths, list) or len(paths) > 128:
+        raise SearchError("The excluded paths are invalid.")
+    excluded = list(BASE_EXCLUDED_PATHS)
+    for raw_path in paths:
+        if not isinstance(raw_path, str) or not safe_name(raw_path):
+            raise SearchError("Excluded paths must be absolute paths inside home.")
+        path = Path(raw_path)
+        if (not path.is_absolute() or str(path) != raw_path or ".." in path.parts
+                or not path.is_relative_to(home) or path == home):
+            raise SearchError("Excluded paths must be absolute paths inside home.")
+        parts = path.relative_to(home).parts
+        if parts not in excluded:
+            excluded.append(parts)
+    return Policy(home, BASE_EXCLUSIONS | frozenset(names), tuple(excluded))
+
+
+@dataclass(frozen=True)
+class Entry:
+    parts: tuple
+    device: int
+    inode: int
+    directory: bool
+
+    @property
+    def label(self):
+        return "/".join(self.parts) + ("/" if self.directory else "")
+
+
+@dataclass
+class Scan:
+    policy: Policy
+    entries: list = field(default_factory=list)
+    incomplete_reasons: set = field(default_factory=set)
+    visited: int = 0
+    path_bytes: int = 0
+    root_identity: tuple = ()
+
+    def as_json(self):
+        return {
+            "root": str(self.policy.root),
+            "paths": [entry.label for entry in self.entries],
+            "complete": not self.incomplete_reasons,
+            "incomplete_reasons": sorted(self.incomplete_reasons),
+        }
+
+
+def excluded_path(policy, parts):
+    return any(parts[:len(excluded)] == excluded for excluded in policy.excluded_paths)
+
+
+def home_order(child):
+    name = child.name
+    rank = PERSONAL_FOLDERS.index(name) if name in PERSONAL_FOLDERS else len(PERSONAL_FOLDERS)
+    return rank, name.casefold(), name
+
+
+def scan(policy, *, max_results=MAX_RESULTS, max_visited=MAX_VISITED,
+         max_seconds=MAX_SECONDS, max_depth=MAX_DEPTH,
+         max_path_bytes=MAX_PATH_BYTES, clock=time.monotonic):
+    result = Scan(policy)
+    deadline = clock() + max_seconds
+    stopped = False
+
+    def limit_reached():
+        nonlocal stopped
+        if stopped:
+            return True
+        if clock() >= deadline:
+            result.incomplete_reasons.add("time limit")
+        elif result.visited >= max_visited:
+            result.incomplete_reasons.add("entry scan limit")
+        elif len(result.entries) >= max_results:
+            result.incomplete_reasons.add("result limit")
+        else:
+            return False
+        stopped = True
+        return True
+
+    def walk(fd, parts):
+        nonlocal stopped
+        try:
+            with os.scandir(fd) as listing:
+                children = listing if parts else sorted(listing, key=home_order)
+                for child in children:
+                    if limit_reached():
+                        return
+                    result.visited += 1
+                    name = child.name
+                    if name.startswith("."):
+                        continue
+                    if not safe_name(name):
+                        result.incomplete_reasons.add("unsupported filenames")
+                        continue
+                    child_parts = parts + (name,)
+                    if excluded_path(policy, child_parts):
+                        continue
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except OSError:
+                        result.incomplete_reasons.add("unavailable entries")
+                        continue
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    if (info.st_dev != result.root_identity[0]
+                            or not (is_dir or stat.S_ISREG(info.st_mode))
+                            or (is_dir and name in policy.excluded_dir_names)):
+                        continue
+                    entry = Entry(child_parts, info.st_dev, info.st_ino, is_dir)
+                    label_bytes = len(entry.label.encode("utf-8")) + 1
+                    if result.path_bytes + label_bytes > max_path_bytes:
+                        result.incomplete_reasons.add("path text limit")
+                        stopped = True
+                        return
+                    result.entries.append(entry)
+                    result.path_bytes += label_bytes
+                    if not is_dir:
+                        continue
+                    if len(child_parts) >= max_depth:
+                        result.incomplete_reasons.add("folder depth limit")
+                        continue
+                    if limit_reached():
+                        return
+                    try:
+                        child_fd = os.open(name, DIR_FLAGS, dir_fd=fd)
+                    except OSError:
+                        result.incomplete_reasons.add("unavailable folders")
+                        continue
+                    try:
+                        actual = os.fstat(child_fd)
+                        if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                            result.incomplete_reasons.add("changed folders")
+                            continue
+                        walk(child_fd, child_parts)
+                    finally:
+                        os.close(child_fd)
+        except OSError:
+            result.incomplete_reasons.add("unavailable folders")
+
+    try:
+        root_fd = os.open(policy.root, DIR_FLAGS)
+    except OSError as exc:
+        raise SearchError("The home folder could not be opened safely.") from exc
+    try:
+        root_info = os.fstat(root_fd)
+        result.root_identity = (root_info.st_dev, root_info.st_ino)
+        walk(root_fd, ())
+    finally:
+        os.close(root_fd)
+    result.entries.sort(key=lambda entry: (entry.label.casefold(), entry.label))
+    return result
+
+
+def validate_selection(result, entry):
+    """Check each path component without following symlinks, then its identity."""
+    fd = None
+    try:
+        fd = os.open(result.policy.root, DIR_FLAGS)
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != result.root_identity:
+            raise SearchError("The home folder changed. Search again.")
+        for part in entry.parts[:-1]:
+            next_fd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            if os.fstat(fd).st_dev != entry.device:
+                raise SearchError("The selected path changed. Search again.")
+        info = os.stat(entry.parts[-1], dir_fd=fd, follow_symlinks=False)
+        if ((info.st_dev, info.st_ino) != (entry.device, entry.inode)
+                or stat.S_ISDIR(info.st_mode) != entry.directory
+                or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+            raise SearchError("The selected file or folder changed. Search again.")
+        return info
+    except OSError as exc:
+        raise SearchError("The selected path is no longer available. Search again.") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def reveal_only(entry, info):
+    return not entry.directory and (
+        bool(info.st_mode & 0o111)
+        or Path(entry.parts[-1]).suffix.casefold() in REVEAL_SUFFIXES
+    )
+
+
+def listed(policy, parts, directory, *, max_depth=MAX_DEPTH):
+    """Whether scan() can list this path (its parts under the root), by the scan's name filters:
+    every component visible and one literal name, outside the excluded paths, no excluded folder
+    name on the way, within the depth limit. validate_selection checks the files themselves."""
+    if not 1 <= len(parts) <= max_depth:
+        return False
+    for depth, name in enumerate(parts, 1):
+        if (not isinstance(name, str) or name.startswith(".") or "/" in name or not safe_name(name)
+                or excluded_path(policy, tuple(parts[:depth]))
+                or ((directory or depth < len(parts)) and name in policy.excluded_dir_names)):
+            return False
+    return True
+
+
+def selection(policy, root_identity, parts, device, inode, directory):
+    """What launch_selection needs for a file a launcher listed earlier, by its path and identity
+    (desktop-commands open-file), refused unless scan() can list it: the same filters, on the
+    home folder's device. launch_selection then rechecks the home folder, every component (no
+    symlinks) and the inode."""
+    parts = tuple(parts)
+    if not listed(policy, parts, directory) or device != root_identity[0]:
+        raise SearchError("That file or folder is not one the launcher lists.")
+    return Scan(policy, root_identity=tuple(root_identity)), Entry(parts, device, inode, directory)
+
+
+def file_glyph(entry):
+    """The glyph Super+Space shows for this file or folder: its kind's, and the home folder's own
+    folders (Documents, Downloads...) their outlines."""
+    name = entry.parts[-1]
+    if entry.directory:
+        return HOME_FOLDER_GLYPHS.get(name, "folder") if len(entry.parts) == 1 else "folder"
+    dot = name.rfind(".")
+    return FILE_GLYPHS.get(name[dot + 1:].lower() if dot > 0 else "", "file")
+
+
+def folder_of(entry):
+    """The folder an item is in, as Super+Space shows it: "~/Documents/Taxes", or "~"."""
+    folder = "/".join(entry.parts[:-1])
+    return "~/" + folder if folder else "~"
+
+
+def file_row(entry):
+    """A result as a row: "2025.pdf  ·  ~/Documents/Taxes" (a folder's name has no slash: its
+    glyph says it is one), then after a tab the relative path typed text matches, a folder's
+    ending in a slash ("Documents/Taxes/receipts/"). The menu answers by index, so only what it
+    shows and matches matters."""
+    return entry.parts[-1] + ROW_SEPARATOR + folder_of(entry) + "\t" + entry.label
+
+
+def choose(labels, prompt, message="", *, icons=None, glyph=SEARCH_GLYPH, meta=None, placeholder=None, paths=False):
+    """Pick one of LABELS on the palette: its index, or None when cancelled. icons: one glyph per
+    row (all rows or none); glyph: the header's; meta: the text that splits a row into its name and
+    the muted note after it; paths: the rows are file_row()s, matched by their relative path."""
+    if not labels:
+        return None
+    rows = labels
+    if icons is not None:
+        if len(icons) != len(labels):
+            raise SearchError("Menu icons must match the entries.")
+        rows = [label + "\0icon\x1f" + icon for label, icon in zip(labels, icons)]
+    args = [GOOSE_PICK, "--dmenu", "--index", "--only-match",
+            "--log-level=none", "--log-no-syslog", "--prompt=" + prompt, "--goose-icon=" + glyph]
+    if meta:
+        args.append("--goose-meta=" + meta)
+    if paths:
+        args.extend(PATH_COLUMNS)
+    if placeholder:
+        args.append("--placeholder=" + placeholder)
+    if message:
+        args.append("--mesg=" + message)
+    try:
+        completed = subprocess.run(
+            args, input="\n".join(rows) + "\n", text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError as exc:
+        raise SearchError("The file picker could not start.") from exc
+    if completed.returncode in {1, 2, -15}:  # Escape/focus loss or outside-click SIGTERM
+        return None
+    if completed.returncode != 0:
+        raise SearchError("The file picker did not finish normally.")
+    index = completed.stdout.strip()
+    if not index.isascii() or not index.isdecimal() or len(index) > 8:
+        raise SearchError("The file picker returned an invalid selection.")
+    number = int(index)
+    if number >= len(labels):
+        raise SearchError("The file picker returned an invalid selection.")
+    return number
+
+
+def notify(message):
+    try:
+        subprocess.run(
+            ["/usr/bin/notify-send", "--app-name=File search", "File search", message],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def launch_selection(result, entry, *, show_folder=False):
+    info = validate_selection(result, entry)
+    path = result.policy.root.joinpath(*entry.parts)
+    if show_folder or reveal_only(entry, info):
+        path = path.parent
+    # GIO delegates to the registered application and returns. Waiting directly
+    # for Thunar could mistake its long-lived GUI process for a hung dispatcher.
+    args = ["/usr/bin/gio", "open", str(path)]
+    try:
+        completed = subprocess.run(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=15, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SearchError("The application took too long to respond. Check whether it opened.") from exc
+    except OSError as exc:
+        raise SearchError("The file manager or default application could not start.") from exc
+    if completed.returncode != 0:
+        raise SearchError("The file manager or default application could not open this item.")
+
+
+def menu(policy):
+    result = scan(policy)
+    # A partial scan says so in the footer note; the title stays the list's name.
+    if result.incomplete_reasons:
+        message = "Partial results: " + ", ".join(sorted(result.incomplete_reasons)) + "."
+    else:
+        message = "Visible home files and folders. Hidden and excluded folders are skipped."
+    if not result.entries:
+        notify("No matching files or folders were found. " + message)
+        return
+    index = choose([file_row(entry) for entry in result.entries], "Files> ", message,
+                   icons=[file_glyph(entry) for entry in result.entries], meta=ROW_SEPARATOR,
+                   placeholder="Find a file or folder…", paths=True)
+    if index is None:
+        return
+    entry = result.entries[index]
+    info = validate_selection(result, entry)
+    # The second menu is about the chosen item: its glyph leads, and its rows name what they open
+    # (the item, its folder). Names travel on stdin only: a command line is visible to every
+    # process, so the title just says what kind of item it is.
+    title = "Folder> " if entry.directory else "File> "
+    show = "Show in folder" + ROW_SEPARATOR + folder_of(entry)
+    if reveal_only(entry, info):
+        action = choose([show], title, "Executable files and scripts are shown in the file manager.",
+                        icons=["folder"], glyph=file_glyph(entry), meta=ROW_SEPARATOR)
+        if action is not None:
+            launch_selection(result, entry, show_folder=True)
+        return
+    action = choose([("Open folder" if entry.directory else "Open") + ROW_SEPARATOR + entry.parts[-1], show], title,
+                    icons=["folder-open" if entry.directory else "external-link", "folder"],
+                    glyph=file_glyph(entry), meta=ROW_SEPARATOR)
+    if action is not None:
+        launch_selection(result, entry, show_folder=action == 1)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--notify-errors", action="store_true", help="also show errors as desktop notifications")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("menu", help="scan home and open the filename picker")
+    listing = commands.add_parser("list", help="scan home without opening any windows")
+    listing.add_argument("--json", action="store_true", help="print paths and completeness as JSON")
+    args = parser.parse_args(argv)
+    try:
+        policy = load_policy()
+        if args.command == "menu":
+            menu(policy)
+        else:
+            result = scan(policy)
+            if args.json:
+                print(json.dumps(result.as_json(), ensure_ascii=False))
+            else:
+                for entry in result.entries:
+                    print(entry.label)
+                if result.incomplete_reasons:
+                    print("Partial results: " + ", ".join(sorted(result.incomplete_reasons)), file=sys.stderr)
+        return 0
+    except SearchError as exc:
+        print("File search: " + str(exc), file=sys.stderr)
+        if args.notify_errors:
+            notify(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

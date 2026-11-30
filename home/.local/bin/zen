@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keep Zen's stderr and exit status so a silent crash leaves a trace
+# (exit 1 after a Gdk/Wayland message = compositor dropped it; 137 = SIGKILL).
+log="${XDG_STATE_HOME:-$HOME/.local/state}/zen-launch.log"
+mkdir -p "${log%/*}"
+echo "=== $(date '+%F %T') start $$ $*" >>"$log"
+"/home/xhr1s/.tarball-installations/zen/zen" "$@" >>"$log" 2>&1
+rc=$?
+echo "=== $(date '+%F %T') exit $rc ($$)" >>"$log"
+exit $rc

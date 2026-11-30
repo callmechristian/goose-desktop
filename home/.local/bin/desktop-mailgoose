@@ -1,0 +1,3 @@
+#!/usr/bin/python3 -I
+import runpy
+raise SystemExit(runpy.run_path("/home/xhr1s/goose-projects/mailgoose_app.py")["main"]())

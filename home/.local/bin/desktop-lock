@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+"""Lock the session with GoOSe's lock screen, and answer whether it is locked.
+
+The locker is a Quickshell process (WlSessionLock). This helper supervises it and holds an exclusive flock on
+$XDG_RUNTIME_DIR/goose-lock/lock for as long as the session is locked: a held lock file IS the lock state
+("locked by GoOSe"), for every detector. Quickshell exiting 0 means the user unlocked. If it crashes, Hyprland
+keeps the session locked (misc.allow_session_lock_restore) and a new locker takes over, so it is started again;
+when it keeps failing, or cannot start at all, desktop-lock exits 1 (the session could not be locked). There is no
+other locker to fall back to. A second call while locked does nothing."""
+import argparse
+import collections
+import errno
+import fcntl
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import syslog
+import time
+
+HOME = Path('/home/xhr1s')
+QUICKSHELL = '/usr/bin/quickshell'
+LOCK_QML = HOME / '.local/lib/goose-login/lock.qml'
+UWSM_APP = '/usr/bin/uwsm-app'
+# A crashed locker is started again at most MAX_RESTARTS times within RESTART_WINDOW seconds, after the
+# matching pause; the next failure gives up (exit 1).
+MAX_RESTARTS = 5
+RESTART_WINDOW = 60
+BACKOFF = (0.2, 0.5, 1.0, 1.0, 1.0)
+# How long --background waits to hear that the locker failed at once (no locker, no permission).
+BACKGROUND_WAIT = 0.4
+# How long --background waits for its app-scope launch to hold the lock before it locks directly instead
+# (uwsm-app can fail late: its pipe timeout, its lock timeout, a daemon restart).
+BACKGROUND_CONFIRM = 2.0
+# Log lines also go to the journal, as stderr may be /dev/null or a pipe that nobody reads.
+JOURNAL = True
+
+
+def log(message):
+    # Never a secret. A closed stderr must not end the lock. stderr that already is the journal (a service) is
+    # not written twice.
+    try:
+        print('desktop-lock: ' + message, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+    try:
+        if JOURNAL and not stat.S_ISSOCK(os.fstat(2).st_mode):
+            syslog.openlog('desktop-lock')
+            syslog.syslog(syslog.LOG_NOTICE, message)
+    except (OSError, ValueError):
+        pass
+
+
+def runtime_dir():
+    return Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+
+
+def lock_path():
+    return runtime_dir() / 'goose-lock' / 'lock'
+
+
+def lock_held(path=None):
+    """Is GoOSe's lock file held? The same check, in the same words, is in every detector. A shared,
+    non-blocking probe: it fails only while the exclusive lock is held, and never creates the file."""
+    try:
+        fd = os.open(path or lock_path(), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
+def session_locked():
+    """Locked by GoOSe: the lock file is held."""
+    return lock_held()
+
+
+def acquire():
+    """The held lock file's descriptor, or None when another desktop-lock holds it. A detector's probe
+    holds a shared lock for an instant, so a refusal is asked again a few times before it is believed."""
+    directory = runtime_dir() / 'goose-lock'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.stat().st_uid != os.getuid():
+        raise OSError(errno.EPERM, 'The lock directory belongs to another user')
+    fd = os.open(directory / 'lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        for attempt in range(4):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.03)
+                continue
+            try:
+                # Only for whoever looks into the file; the lock is the flock.
+                os.ftruncate(fd, 0)
+                os.write(fd, b'%d\n' % os.getpid())
+            except OSError:
+                pass
+            return fd
+    except OSError:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+class Locker:
+    """The running locker, so a termination request can reach it."""
+    process = None
+    stopping = False
+
+
+def stop(signum, _frame):
+    Locker.stopping = True
+    if Locker.process is not None and Locker.process.poll() is None:
+        Locker.process.terminate()
+
+
+def run_locker(argv, env=None):
+    """Run `argv` until it exits and return its exit code (negative for a signal), or None if it did not start."""
+    try:
+        Locker.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=env)
+    except OSError as error:
+        log(f'could not start {argv[0]}: {error.strerror or error}')
+        return None
+    if Locker.stopping:
+        Locker.process.terminate()
+    try:
+        return Locker.process.wait()
+    finally:
+        Locker.process = None
+
+
+def quickshell_usable():
+    return os.access(QUICKSHELL, os.X_OK) and LOCK_QML.is_file()
+
+
+def supervise():
+    """Run the lock screen until the user unlocks. Returns the exit code of the whole lock."""
+    failures = collections.deque()
+    if quickshell_usable():
+        # A crash must exit non-zero (no crash handler to turn it into a clean exit, no waiting for a bug report).
+        env = dict(os.environ)
+        env.update(QS_DISABLE_CRASH_HANDLER='1', QS_DISABLE_FILE_WATCHER='1')
+        while True:
+            started = time.monotonic()
+            code = run_locker([QUICKSHELL, '--path', str(LOCK_QML)], env)
+            if Locker.stopping:
+                return 128 + signal.SIGTERM
+            if code == 0:
+                log('unlocked')
+                return 0
+            if code is None:
+                log('the lock screen could not be started; the session could not be locked')
+                return 1
+            now = time.monotonic()
+            failures.append(now)
+            while failures and now - failures[0] > RESTART_WINDOW:
+                failures.popleft()
+            how = f'signal {-code}' if code < 0 else f'code {code}'
+            if len(failures) > MAX_RESTARTS:
+                log(f'the lock screen failed {len(failures)} times in {RESTART_WINDOW} s (last: {how}); '
+                    'the session could not be locked')
+                return 1
+            pause = BACKOFF[min(len(failures), len(BACKOFF)) - 1]
+            log(f'the lock screen ended with {how} after {now - started:.1f} s; starting it again in {pause} s')
+            time.sleep(pause)
+            if Locker.stopping:
+                return 128 + signal.SIGTERM
+    log('the lock screen or quickshell is missing; the session could not be locked')
+    return 1
+
+
+def lock():
+    try:
+        fd = acquire()
+    except OSError as error:
+        # The lock file only tells detectors and later calls; the screen is locked without it.
+        log(f'the lock state is unavailable ({error.strerror or error}); locking without it')
+        fd = -1
+    if fd is None:
+        log('already locked')
+        return 0
+    for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(name, stop)
+    try:
+        return supervise()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def background():
+    """Lock in a process of its own and return at once, for a caller that must not block (hypridle, a menu action).
+    It runs in an app scope of its own when uwsm can make one, so stopping the caller's service or scope does
+    not end the lock, and still reports a locker that fails at once."""
+    me = os.path.abspath(__file__)
+    # The journal (a socket) or a file keeps the lock's log; a pipe would hold the caller's read open until the unlock.
+    try:
+        stderr = subprocess.DEVNULL if stat.S_ISFIFO(os.fstat(2).st_mode) else None
+    except OSError:
+        stderr = subprocess.DEVNULL
+    if session_locked():
+        return 0
+    launches = [([UWSM_APP, '--', me], BACKGROUND_CONFIRM)] if os.access(UWSM_APP, os.X_OK) else []
+    launches.append(([sys.executable, '-I', me], BACKGROUND_WAIT))
+    code = 1
+    for argv, patience in launches:
+        try:
+            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                                     start_new_session=True)
+        except OSError as error:
+            log(f'could not start the lock with {argv[0]}: {error.strerror or error}')
+            continue
+        # The lock is up once its file is held. A launch that does not get there in time (uwsm-app can stall or
+        # fail late) is followed by a direct one; it is single-instance, so a late start of the first is harmless.
+        # A locker that fails at once may still have held the file for an instant, so the first moments only listen
+        # for an exit.
+        begun = time.monotonic()
+        while True:
+            code = child.poll()
+            if code is not None:
+                break
+            elapsed = time.monotonic() - begun
+            if elapsed >= BACKGROUND_WAIT and lock_held():
+                return 0
+            if elapsed >= patience:
+                break
+            time.sleep(0.02)
+        if code == 0:
+            return 0
+        if code is None:
+            if argv is not launches[-1][0]:
+                log(f'the lock started with {argv[0]} is not up after {patience} s')
+                continue
+            return 0
+        log(f'the lock started with {argv[0]} ended with code {code}')
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--status', action='store_true', help='exit 0 when the session is locked, else 1')
+    parser.add_argument('--background', '--no-wait', action='store_true', dest='background',
+                        help='lock in a detached process and return at once')
+    args = parser.parse_args()
+    if args.status:
+        locked = session_locked()
+        print('locked' if locked else 'unlocked')
+        return 0 if locked else 1
+    return background() if args.background else lock()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

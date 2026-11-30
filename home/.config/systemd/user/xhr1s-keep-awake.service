@@ -1,0 +1,16 @@
+[Unit]
+Description=Manual keep-awake override for this desktop session
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/home/xhr1s/.local/bin/desktop-power _hold
+TimeoutStartSec=10
+TimeoutStopSec=5
+KillMode=control-group
+Restart=no
+
+# Deliberately no Install section: this is never enabled or restored at login.

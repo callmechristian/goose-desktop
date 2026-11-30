@@ -1,0 +1,5 @@
+#!/usr/bin/python3 -I
+import sys
+sys.path.insert(0, '/home/xhr1s/.local/lib/xhr1s-live-talk')
+from controller import main
+raise SystemExit(main())

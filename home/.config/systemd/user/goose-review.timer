@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the GoOSe nightly review at 03:30
+
+[Timer]
+OnCalendar=*-*-* 03:30
+Persistent=false
+AccuracySec=1min
+Unit=goose-review.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Calendar reminders (Ember Calendar / Google Calendar, via Evolution Data Server)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/evolution-data-server/evolution-alarm-notify
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

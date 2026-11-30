@@ -1,0 +1,12 @@
+AuthModel 1.0 AuthModel.qml
+CapsLock 1.0 CapsLock.qml
+Handoff 1.0 Handoff.qml
+KitSettings 1.0 KitSettings.qml
+LockAuth 1.0 LockAuth.qml
+LoginScreen 1.0 LoginScreen.qml
+MessageLine 1.0 MessageLine.qml
+MonumentMark 1.0 MonumentMark.qml
+NameLine 1.0 NameLine.qml
+PasswordField 1.0 PasswordField.qml
+PowerActions 1.0 PowerActions.qml
+Shake 1.0 Shake.qml

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <!-- Okular PDF icon adapted from Arcticons, CC BY-SA 4.0.
+       Original: https://github.com/Arcticons-Team/Arcticons/blob/8866512cc4edbc2650a6478c6264d88db778fe8d/icons/black/pdf_viewer.svg
+       License: https://creativecommons.org/licenses/by-sa/4.0/
+       Changes: scaled from 48 to 24 units, recolored, stroke adjusted to 2 displayed units. -->
+  <path transform="scale(0.5)" stroke-width="4" d="M20.9039,29.598v-11.2033h1.8672c3.0937,0,5.6017,2.5079,5.6017,5.6017h0c0,3.0937-2.5079,5.6017-5.6017,5.6017h-1.8672Z" />
+  <line transform="scale(0.5)" stroke-width="4" x1="31.917" y1="18.4393" x2="37.5" y2="18.4393" />
+  <line transform="scale(0.5)" stroke-width="4" x1="31.917" y1="24.0223" x2="35.5581" y2="24.0223" />
+  <line transform="scale(0.5)" stroke-width="4" x1="31.917" y1="18.4393" x2="31.917" y2="29.6053" />
+  <path transform="scale(0.5)" stroke-width="4" d="M10.5,29.6053v-11.2033h3.7344c2.0625,0,3.7344,1.672,3.7344,3.7344s-1.672,3.7344-3.7344,3.7344h-3.7344" />
+  <rect transform="scale(0.5)" stroke-width="4" x="5.5" y="5.5" width="37" height="37" rx="4" ry="4" />
+</svg>

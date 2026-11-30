@@ -1,0 +1,354 @@
+#!/usr/bin/python3 -I
+"""Explicit desktop power controls and an event-driven keep-awake status stream."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+
+UNIT = 'xhr1s-keep-awake.service'
+SYSTEMCTL = '/usr/bin/systemctl'
+HELPER = '/home/xhr1s/.local/bin/desktop-power'
+# The menus open on the resident palette (fuzzel's dmenu look-alike; fuzzel itself when it is not running).
+GOOSE_PICK = '/home/xhr1s/.local/bin/goose-pick'
+# The lock screen (GoOSe's Quickshell locker).
+DESKTOP_LOCK = '/home/xhr1s/.local/bin/desktop-lock'
+POWER_ACTIONS = {'suspend': 'Sleep', 'hibernate': 'Hibernate', 'reboot': 'Restart', 'poweroff': 'Shut down'}
+# Kit glyphs (goose-style): one each, so Sleep and Hibernate no longer share a moon (Hibernate stores the
+# session away: archive; hard-drive-download is Back up now), and keep-awake is the coffee cup the
+# command menu gives it.
+POWER_ICONS = {'suspend': 'moon', 'hibernate': 'archive',
+               'reboot': 'refresh-cw', 'poweroff': 'power',
+               'lock': 'lock-keyhole', 'keep-awake-toggle': 'coffee'}
+QUESTIONS = {'suspend': 'Put this computer to sleep?', 'hibernate': 'Hibernate this computer?',
+             'reboot': 'Restart this computer?', 'poweroff': 'Shut this computer down?'}
+CAPABILITIES = {'suspend': 'CanSuspend', 'hibernate': 'CanHibernate', 'reboot': 'CanReboot', 'poweroff': 'CanPowerOff'}
+PR_SET_PDEATHSIG = 1
+
+
+class PowerError(Exception):
+    pass
+
+
+def run(argv, *, timeout=8, check=True):
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PowerError('Power controls did not respond. Please try again.') from error
+    if check and result.returncode:
+        raise PowerError('The request was not completed. Another app may be blocking it; no blocker was overridden.')
+    return result
+
+
+def unit_state(name=UNIT):
+    result = run([SYSTEMCTL, '--user', 'show', name, '--property=ActiveState', '--property=LoadState'], check=False)
+    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if result.returncode or fields.get('LoadState') != 'loaded':
+        return 'unavailable'
+    return fields.get('ActiveState', 'unavailable')
+
+
+def capability(action):
+    result = run(['/usr/bin/busctl', '--system', '--json=short', 'call', 'org.freedesktop.login1',
+                  '/org/freedesktop/login1', 'org.freedesktop.login1.Manager', CAPABILITIES[action]], check=False)
+    try:
+        value = json.loads(result.stdout)
+        answer = value['data'][0]
+        if result.returncode == 0 and answer in {'yes', 'no', 'na', 'challenge'}:
+            return answer
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    return 'unknown'
+
+
+def battery_summary(root=Path('/sys/class/power_supply')):
+    """On-demand menu status, restricted to system batteries and AC supplies."""
+    states = []
+    ac = False
+    try:
+        supplies = list(root.iterdir())[:128]
+    except OSError:
+        return 'Battery status unavailable'
+    for supply in supplies:
+        try:
+            kind = (supply / 'type').read_text()[:64].strip()
+            if kind == 'Mains' or kind.startswith('USB'):
+                ac |= (supply / 'online').read_text()[:8].strip() == '1'
+            elif kind == 'Battery':
+                scope = (supply / 'scope').read_text()[:64].strip() if (supply / 'scope').exists() else ''
+                if scope != 'System' and (scope or not re.fullmatch(r'BAT[0-9]+', supply.name)):
+                    continue
+                percent = int((supply / 'capacity').read_text()[:8].strip())
+                status = (supply / 'status').read_text()[:64].strip()
+                if not 0 <= percent <= 100:
+                    continue
+                if status not in {'Charging', 'Discharging', 'Not charging', 'Full', 'Unknown'}:
+                    status = 'Unknown'
+                states.append(f'{percent}% · {status.lower()}')
+        except (OSError, ValueError):
+            continue
+    if states:
+        return ('AC · ' if ac else 'Battery · ') + ' / '.join(states)
+    return 'External power' if ac else 'Battery status unavailable'
+
+
+def pick(labels, prompt, *, icons=None, message='', glyph='power'):
+    """The index of the chosen row, or None. message: a status or notice for the menu's footer;
+    glyph: the menu's header glyph. A ' · ' in a label splits it into the row's title and a muted note."""
+    rows = labels
+    if icons is not None:
+        if len(icons) != len(labels):
+            raise PowerError('Menu icons must match the entries.')
+        rows = [label + '\0icon\x1f' + icon for label, icon in zip(labels, icons)]
+    argv = [GOOSE_PICK, '--dmenu', '--index', '--only-match', '--log-level=none', '--log-no-syslog',
+            '--layer=overlay', '--width=70', '--lines=10', '--prompt=' + prompt, '--goose-icon=' + glyph,
+            '--goose-meta= · ']
+    if message:
+        argv.append('--mesg=' + message)
+    try:
+        result = subprocess.run(argv, input='\n'.join(rows) + '\n', text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=False)
+    except OSError as error:
+        raise PowerError('The power menu could not open.') from error
+    value = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r'[0-9]{1,3}', value):
+        return None
+    index = int(value)
+    return index if 0 <= index < len(labels) else None
+
+
+def notify(message):
+    run(['/usr/bin/notify-send', '--app-name=Power', 'Desktop power', message], check=False)
+
+
+def keep_awake(toggle=True):
+    state = unit_state()
+    if state not in {'active', 'inactive', 'failed'}:
+        raise PowerError('Keep-awake is changing or unavailable. Please try again shortly.')
+    verb = 'stop' if state == 'active' else 'start'
+    run([SYSTEMCTL, '--user', verb, UNIT], timeout=20)
+    wanted = 'inactive' if verb == 'stop' else 'active'
+    if unit_state() != wanted:
+        raise PowerError('Keep-awake did not reach the requested state.')
+    notify('Keep awake off.' if verb == 'stop' else 'Keep awake on until you turn it off or log out. Lid closing will not sleep.')
+
+
+def goose_lock_held():
+    """Is GoOSe's lock file held (desktop-lock is locking the session)? A shared, non-blocking probe: it
+    fails only while the exclusive lock is held, and never creates the file."""
+    try:
+        fd = os.open(Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'goose-lock' / 'lock',
+                     os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
+def session_locked():
+    """Locked by GoOSe: desktop-lock holds its lock file for as long as the session is locked."""
+    return goose_lock_held()
+
+
+def lock():
+    # The check is for duplicate avoidance, never a lock-readiness test; desktop-lock is single-instance as well.
+    if session_locked():
+        return
+    try:
+        process = subprocess.Popen([DESKTOP_LOCK, '--background'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        failed = process.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PowerError('The lock screen could not start.') from error
+    if failed:
+        raise PowerError('The lock screen could not start.')
+
+
+def power(action):
+    if action not in POWER_ACTIONS:
+        raise PowerError('Unknown power action.')
+    if capability(action) not in {'yes', 'challenge'}:
+        raise PowerError(POWER_ACTIONS[action] + ' is currently unavailable.')
+    sleeping = action in {'suspend', 'hibernate'}
+    awake = unit_state()
+    detail = 'Keep-awake will be turned off. ' if sleeping and awake == 'active' else ''
+    detail += 'Your session will lock first.' if sleeping else 'Save your work before continuing.'
+    # Cancel first; no Enter verb, since Enter means Cancel or the action by the row.
+    if pick(['Cancel', POWER_ACTIONS[action] + ' now'], QUESTIONS[action] + ' ',
+            icons=['x', POWER_ICONS[action]], message=detail, glyph=POWER_ICONS[action]) != 1:
+        return
+    # No destructive operation is called until the fixed confirmation matches.
+    if sleeping and unit_state('hypridle.service') != 'active':
+        raise PowerError('Sleep was cancelled because the lock-before-sleep service is not running.')
+    if sleeping:
+        awake = unit_state()
+        if awake not in {'active', 'inactive', 'failed'}:
+            raise PowerError('Sleep was cancelled while keep-awake is changing or unavailable.')
+        if awake == 'active':
+            run([SYSTEMCTL, '--user', 'stop', UNIT], timeout=20)
+            if unit_state() != 'inactive':
+                raise PowerError('Keep-awake did not stop; sleep was cancelled.')
+    # Explicitly check inhibitors even when launched without a terminal. Never
+    # bypass another application's inhibitors or force a power operation.
+    run([SYSTEMCTL, '--check-inhibitors=yes', action], timeout=60)
+
+
+def menu():
+    awake = unit_state()
+    awake_label = 'Turn keep-awake off' if awake == 'active' else 'Keep awake until logout'
+    entries = [('lock', 'Lock screen'), ('keep-awake-toggle', awake_label),
+               ('suspend', 'Sleep'), ('hibernate', 'Hibernate'), ('reboot', 'Restart'), ('poweroff', 'Shut down')]
+    labels = []
+    for action, label in entries:
+        if action in POWER_ACTIONS:
+            available = capability(action)
+            label += ' · unavailable' if available not in {'yes', 'challenge'} else ''
+        labels.append(label)
+    # The battery summary is a status, not a prompt: it goes to the footer, under a plain title.
+    index = pick(labels, 'Power: ', icons=[POWER_ICONS[action] for action, _ in entries],
+                 message=battery_summary())
+    if index is not None:
+        perform(entries[index][0])
+
+
+def perform(action):
+    if action == 'menu':
+        menu()
+    elif action == 'lock':
+        lock()
+    elif action == 'keep-awake-toggle':
+        keep_awake()
+    else:
+        power(action)
+
+
+def hold():
+    """Hold logind's inhibitor FD and signal readiness from the main process."""
+    address = os.environ.get('NOTIFY_SOCKET')
+    if not address:
+        raise PowerError('Keep-awake must be started through its user service.')
+    import dbus
+    try:
+        bus = dbus.SystemBus()
+        manager = dbus.Interface(bus.get_object('org.freedesktop.login1', '/org/freedesktop/login1'),
+                                 'org.freedesktop.login1.Manager')
+        descriptor = manager.Inhibit('idle:handle-lid-switch', 'Desktop',
+                                     'Manual keep-awake (until off or logout)', 'block').take()
+    except (dbus.DBusException, OSError) as error:
+        raise PowerError('Keep-awake could not acquire the lid and idle inhibitor.') from error
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as connection:
+            connection.connect(address)
+            connection.sendall(b'READY=1\nSTATUS=Keeping awake until disabled or logout')
+        while True:
+            signal.pause()
+    finally:
+        # Normal service termination also closes the FD through process exit.
+        os.close(descriptor)
+
+
+def exit_with_parent(sig=signal.SIGTERM):
+    """Have Linux send `sig` when the parent (the panel) dies, and return a check that
+    turns false once the parent has gone (this process was reparented)."""
+    parent = os.getppid()
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, int(sig), 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
+    return lambda: os.getppid() == parent
+
+
+def watch():
+    """One panel-owned native D-Bus subscription; no status polling. It ends with the panel: one that
+    dies hard (a crash, SIGKILL) cannot stop its children, and the user manager would adopt this one."""
+    # Asked first, before the slow D-Bus imports: a panel that dies earlier is not signalled.
+    alive = exit_with_parent()
+    import dbus
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    manager = dbus.Interface(bus.get_object('org.freedesktop.systemd1', '/org/freedesktop/systemd1'),
+                             'org.freedesktop.systemd1.Manager')
+    manager.Subscribe()
+    path = str(manager.LoadUnit(UNIT))
+    properties = dbus.Interface(bus.get_object('org.freedesktop.systemd1', path), 'org.freedesktop.DBus.Properties')
+    previous = None
+
+    def emit(*_args):
+        nonlocal previous
+        try:
+            state = properties.GetAll('org.freedesktop.systemd1.Unit')
+            active = str(state.get('ActiveState', 'unknown'))
+            loaded = str(state.get('LoadState', '')) == 'loaded'
+            frame = {'available': loaded, 'keep_awake': loaded and active == 'active', 'state': active}
+        except dbus.DBusException:
+            frame = {'available': False, 'keep_awake': False, 'state': 'unavailable'}
+        if frame != previous:
+            print(json.dumps(frame), flush=True)
+            previous = frame
+
+    bus.add_signal_receiver(emit, signal_name='PropertiesChanged', dbus_interface='org.freedesktop.DBus.Properties',
+                            bus_name='org.freedesktop.systemd1', path=path)
+    bus.call_on_disconnection(lambda *_args: sys.exit(1))
+    # The signal only follows a panel that dies after it is set: one already gone shows as a new parent.
+    if not alive():
+        return
+    emit()
+    GLib.MainLoop().run()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--notify-errors', action='store_true')
+    parser.add_argument('action', choices=['menu', 'lock', 'keep-awake-toggle', 'status', 'watch', '_hold', *POWER_ACTIONS])
+    args = parser.parse_args()
+    try:
+        if args.action == 'watch':
+            watch()
+        elif args.action == '_hold':
+            hold()
+        elif args.action == 'status':
+            state = unit_state()
+            print(json.dumps({'available': state != 'unavailable', 'keep_awake': state == 'active',
+                              'state': state, 'battery': battery_summary()}))
+        else:
+            # Prevent overlapping menus and duplicated explicit power requests.
+            runtime = Path('/run/user') / str(os.getuid())
+            fd = os.open(runtime / 'xhr1s-power.lock', os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                perform(args.action)
+            except BlockingIOError:
+                raise PowerError('Another power menu or request is already open.')
+            finally:
+                os.close(fd)
+        return 0
+    except (PowerError, OSError, ImportError) as error:
+        message = str(error) if isinstance(error, PowerError) else 'Power controls are unavailable.'
+        print(message, file=sys.stderr)
+        if args.notify_errors:
+            try:
+                notify(message)
+            except PowerError:
+                pass
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

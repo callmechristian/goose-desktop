@@ -1,0 +1,3 @@
+module Goose.Ascii
+plugin gooseasciiplugin
+classname GooseAsciiPlugin

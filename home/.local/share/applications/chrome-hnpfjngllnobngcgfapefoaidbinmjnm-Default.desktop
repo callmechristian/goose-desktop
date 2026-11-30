@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Terminal=false
+Type=Application
+Name=WhatsApp Web
+Keywords=chat;messaging;messages;whatsapp;
+Exec=/usr/bin/chromium --profile-directory=Default --app-id=hnpfjngllnobngcgfapefoaidbinmjnm
+Icon=whatsapp
+StartupWMClass=crx_hnpfjngllnobngcgfapefoaidbinmjnm

@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+"""Run the dock's background-apps helper: the Task Manager's sampler in its --background mode (see
+background.py; extra arguments go to the sampler). The sampler is imported, not run as a script, so
+Python caches its bytecode: a script is compiled on every start, which costs 5 MB of resident memory
+for as long as the helper lives."""
+import importlib.util
+import sys
+spec=importlib.util.spec_from_file_location('goose_sampler','/home/xhr1s/.local/lib/goose-taskmanager/sampler.py')
+sampler=importlib.util.module_from_spec(spec)
+sys.modules['goose_sampler']=sampler
+spec.loader.exec_module(sampler)
+sys.exit(sampler.main(['--background']+sys.argv[1:]))

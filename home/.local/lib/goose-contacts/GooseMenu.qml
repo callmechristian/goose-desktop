@@ -1,0 +1,1 @@
+/home/xhr1s/.local/lib/goose-style/GooseMenu.qml

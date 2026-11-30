@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# GameMode hook: the ASUS Performance profile while a game runs, on mains power only.
+#   desktop-game-power start   remember the active profile, switch to Performance (on AC, if asusctl exists)
+#   desktop-game-power end     put the remembered profile back
+# Wired in ~/.config/gamemode.ini ([custom] start= / end=). It never fails and never blocks a game:
+# every path exits 0 and every asusctl call has a short timeout.
+# For tests: DESKTOP_GAME_POWER_SUPPLY (power_supply directory) and DESKTOP_GAME_POWER_ASUSCTL (asusctl command).
+set -u
+
+supply=${DESKTOP_GAME_POWER_SUPPLY:-/sys/class/power_supply}
+asusctl=${DESKTOP_GAME_POWER_ASUSCTL:-asusctl}
+state=${XDG_RUNTIME_DIR:-/tmp}/desktop-game-power.previous
+TIMEOUT=(timeout 3)
+
+on_mains() {
+    local dir
+    for dir in "$supply"/*/; do
+        [[ $(<"${dir}type") == Mains && $(<"${dir}online") == 1 ]] 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# The active profile name. asusctl writes its whole output before we look at it (no early-closing pipe).
+active_profile() {
+    local out line
+    out=$("${TIMEOUT[@]}" "$asusctl" profile get 2>/dev/null) || return 1
+    line=${out%%$'\n'*}
+    [[ $line =~ ^Active\ profile:\ ([A-Za-z]+)$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+set_profile() {
+    "${TIMEOUT[@]}" "$asusctl" profile set "$1" >/dev/null 2>&1
+}
+
+start() {
+    command -v "$asusctl" >/dev/null 2>&1 || return 0
+    on_mains || return 0
+    local current
+    current=$(active_profile) || return 0
+    [[ $current == Performance ]] && return 0
+    # A second game keeps the first one's remembered profile.
+    [[ -e $state ]] || { printf '%s\n' "$current" >"$state"; } 2>/dev/null || return 0
+    set_profile Performance
+}
+
+end() {
+    [[ -f $state ]] || return 0
+    local previous current
+    previous=$(<"$state") 2>/dev/null
+    rm -f "$state"
+    [[ $previous =~ ^[A-Za-z]+$ ]] || return 0
+    command -v "$asusctl" >/dev/null 2>&1 || return 0
+    # Leave a profile the user chose during the game alone.
+    current=$(active_profile) || return 0
+    [[ $current == Performance ]] || return 0
+    set_profile "$previous"
+}
+
+case ${1-} in
+    start) start ;;
+    end) end ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+# Put ~/.local/bin (the desktop-*, goose-* and other helpers) first on the session's PATH, as
+# ~/.bashrc does for terminals, so a bare helper name resolves the same everywhere.
+# uwsm sources this after /etc/profile and ~/.profile and exports PATH to the systemd user manager,
+# which Hyprland, uwsm-app, XDG autostart and D-Bus activation inherit. The session needs this file
+# because uwsm re-exports the login shell's PATH over ~/.config/environment.d/10-local-bin.conf,
+# which covers only the user services that start before the session.
+case ":$PATH:" in
+	*":$HOME/.local/bin:"*) ;;
+	*) PATH="$HOME/.local/bin:$PATH" ;;
+esac
+export PATH

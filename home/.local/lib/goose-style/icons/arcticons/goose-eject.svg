@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <!-- goose-eject adapted from Arcticons, CC BY-SA 4.0.
+       Original: https://github.com/Arcticons-Team/Arcticons/blob/8866512cc4edbc2650a6478c6264d88db778fe8d/icons/black/emoji_eject_symbol.svg
+       License: https://creativecommons.org/licenses/by-sa/4.0/
+       Changes: scaled from 48 to 24 units, recolored, stroke adjusted to 2 displayed units. -->
+  <path d="M40.2474,34.8252c.1473-.4003.2455-.8505.2455-1.3013,0-.7006-.2455-1.4012-.6383-2.0016L26.6457,6.7509l-.2455-.2502c-.6383-.6506-1.4242-1.0007-2.3079-1.0007s-1.7185.3503-2.3079,1.0007l-.2455.2502-13.3081,24.7714c-.6874.9009-.8348,2.2022-.3928,3.3029.491,1.2509,1.7185,2.0519,3.0443,2.0519h26.3186c1.3258,0,2.5534-.8006,3.0443-2.0519h.0021" transform="scale(0.5)" stroke-width="4" />
+  <path d="M7.5071,42.5h32.9077" transform="scale(0.5)" stroke-width="4" />
+</svg>

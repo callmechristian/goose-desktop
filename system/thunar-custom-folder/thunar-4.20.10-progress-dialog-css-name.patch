@@ -1,0 +1,14 @@
+--- a/thunar/thunar-progress-dialog.c
++++ b/thunar/thunar-progress-dialog.c
+@@ -86,6 +86,11 @@
+   gobject_class = G_OBJECT_CLASS (klass);
+   gobject_class->dispose = thunar_progress_dialog_dispose;
+   gobject_class->finalize = thunar_progress_dialog_finalize;
++
++  /* A plain GtkWindow has the CSS node "window", which no style sheet can tell from an
++   * application's main window. Name it like GtkDialog's, so the dialog rules of a user
++   * style sheet (the GoOSe GTK dialog colours) reach it as they reach every other dialog. */
++  gtk_widget_class_set_css_name (GTK_WIDGET_CLASS (klass), "dialog");
+ }
+ 
+ 

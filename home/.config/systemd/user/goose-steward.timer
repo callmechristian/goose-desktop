@@ -1,0 +1,12 @@
+[Unit]
+Description=Observe GoOSe and selected desktop services every ten minutes
+
+[Timer]
+OnStartupSec=2m
+OnUnitActiveSec=10m
+RandomizedDelaySec=30s
+AccuracySec=30s
+Unit=goose-steward.service
+
+[Install]
+WantedBy=timers.target

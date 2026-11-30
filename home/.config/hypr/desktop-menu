@@ -1,0 +1,3 @@
+#!/usr/bin/bash
+# Preserve the established settings entry point for hotkeys, dock and commands.
+exec /home/xhr1s/.local/bin/desktop-settings "$@"

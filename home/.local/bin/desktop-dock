@@ -1,0 +1,49 @@
+#!/usr/bin/python3 -I
+"""Choose dock policy without restarting the shell."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+# The menu opens on the resident palette (fuzzel's dmenu look-alike; fuzzel itself when it is not running).
+GOOSE_PICK='/home/xhr1s/.local/bin/goose-pick'
+
+def config():
+    return Path.home()/'.config/xhr1s-desktop/dock.json'
+
+def current():
+    """The saved policy as the shell reads it: 1 for always visible, else 0 (smart hide)."""
+    try:
+        return int(json.loads(config().read_text()).get('mode')=='always')
+    except (OSError,ValueError,AttributeError):
+        return 0
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('mode',choices=['menu','smart','always'],default='menu',nargs='?')
+    mode=parser.parse_args().mode
+    if mode=='menu':
+        # Settings' name and glyph for this choice (Dock visibility, eye). The saved policy is the chooser's
+        # current value: checked, and where the cursor starts.
+        result=subprocess.run([GOOSE_PICK,'--dmenu','--index','--only-match','--cache=/dev/null',
+            '--prompt=Dock visibility  /  ','--width=62','--lines=2','--goose-icon=eye','--goose-meta= · ',
+            '--goose-selected=%d'%current()],
+            input='Smart hide · reveal each section at the bottom edge\0icon\x1feye-off\n'
+                  'Always visible · reserve space below maximized apps\0icon\x1feye\n',
+            text=True,capture_output=True)
+        if result.returncode: return
+        mode={'0':'smart','1':'always'}.get(result.stdout.strip())
+        if mode is None: return
+    path=config()
+    path.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='.dock-')
+    try:
+        with os.fdopen(fd,'w') as f:
+            json.dump({'mode':mode},f);f.write('\n')
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+if __name__=='__main__': main()

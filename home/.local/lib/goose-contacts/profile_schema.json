@@ -1,0 +1,327 @@
+{
+  "version": 2,
+  "comment": "The one declarative registry of profile fields (CONTACTS-HUB.md 10, 11). backend (profile_schema.py) and the QML views read this file; the profile view's panels and Unknown ghosts, the Known meter and the sunburst, the editor's field blocks and the card mapping are all generated from it. Add a field here and it appears everywhere. Types: text, multiline, date, enum, icon-enum, chips, country, level-list, people-list, entry-list, handle-list, relation, rank, heatgrid, custom (and the core types tier, address, typedlist, facts, photos).",
+  "sections": [
+    {"key": "identity", "label": "Identity", "short": "Identity", "icon": "user-round", "color": "#F2889B"},
+    {"key": "relationship", "label": "Relationship", "short": "Bond", "icon": "heart", "color": "#D79BE0"},
+    {"key": "work", "label": "Work & studies", "short": "Work", "icon": "briefcase", "color": "#9CA8F2"},
+    {"key": "life", "label": "Life", "short": "Life", "icon": "leaf", "color": "#7FD08F"},
+    {"key": "reach", "label": "Reach", "short": "Reach", "icon": "message-circle", "color": "#3DA2F5"},
+    {"key": "notes", "label": "Notes", "short": "Notes", "icon": "notebook-pen", "color": "#5FD0D6"}
+  ],
+  "vocab": {
+    "relation_kinds": [
+      {"key": "partner", "label": "Partner", "icon": "heart"},
+      {"key": "spouse", "label": "Spouse", "icon": "rings"},
+      {"key": "ex", "label": "Ex", "icon": "trending-down"},
+      {"key": "child", "label": "Child", "icon": "baby"},
+      {"key": "parent", "label": "Parent", "icon": "user-round"},
+      {"key": "sibling", "label": "Sibling", "icon": "users"},
+      {"key": "cousin", "label": "Cousin", "icon": "users"},
+      {"key": "in-law", "label": "In-law", "icon": "users"},
+      {"key": "godparent", "label": "Godparent", "icon": "star"},
+      {"key": "friend", "label": "Friend", "icon": "handshake"},
+      {"key": "colleague", "label": "Colleague", "icon": "briefcase"},
+      {"key": "boss", "label": "Boss", "icon": "crown"},
+      {"key": "neighbour", "label": "Neighbour", "icon": "house"},
+      {"key": "flatmate", "label": "Flatmate", "icon": "key-round"},
+      {"key": "relative", "label": "Relative", "icon": "users"},
+      {"key": "manager", "label": "Manager", "icon": "briefcase"},
+      {"key": "other", "label": "Other", "icon": "user-round"}
+    ],
+    "networks": [
+      {"key": "linkedin", "label": "LinkedIn", "icon": "linkedin"},
+      {"key": "instagram", "label": "Instagram", "icon": "instagram"},
+      {"key": "facebook", "label": "Facebook", "icon": "facebook"},
+      {"key": "x", "label": "X", "icon": "brand-x"},
+      {"key": "tiktok", "label": "TikTok", "icon": "tiktok"},
+      {"key": "youtube", "label": "YouTube", "icon": "youtube"},
+      {"key": "github", "label": "GitHub", "icon": "github"},
+      {"key": "strava", "label": "Strava", "icon": "strava"},
+      {"key": "website", "label": "Website", "icon": "globe"},
+      {"key": "other", "label": "Other", "icon": "link"}
+    ],
+    "messengers": [
+      {"key": "whatsapp", "label": "WhatsApp", "icon": "whatsapp"},
+      {"key": "telegram", "label": "Telegram", "icon": "telegram"},
+      {"key": "signal", "label": "Signal", "icon": "signal"},
+      {"key": "imessage", "label": "iMessage", "icon": "imessage"},
+      {"key": "discord", "label": "Discord", "icon": "discord"},
+      {"key": "slack", "label": "Slack", "icon": "slack"},
+      {"key": "teams", "label": "Teams", "icon": "teams"},
+      {"key": "other", "label": "Other", "icon": "message-circle"}
+    ],
+    "country_roles": [
+      {"key": "home", "label": "Lives in"},
+      {"key": "origin", "label": "From"}
+    ],
+    "travel_roles": [
+      {"key": "visited", "label": "Visited"},
+      {"key": "wish", "label": "Wish list"}
+    ],
+    "language_levels": [
+      {"key": "native", "label": "Native"},
+      {"key": "fluent", "label": "Fluent"},
+      {"key": "basic", "label": "Basic"}
+    ],
+    "diets": [
+      {"key": "vegetarian", "label": "Vegetarian", "emoji": "🥗"},
+      {"key": "vegan", "label": "Vegan", "emoji": "🌱"},
+      {"key": "pescatarian", "label": "Pescatarian", "emoji": "🐟"},
+      {"key": "halal", "label": "Halal", "emoji": "☪️"},
+      {"key": "kosher", "label": "Kosher", "emoji": "✡️"},
+      {"key": "gluten-free", "label": "Gluten-free", "emoji": "🌾"},
+      {"key": "lactose-free", "label": "Lactose-free", "emoji": "🥛"},
+      {"key": "keto", "label": "Keto", "emoji": "🥩"}
+    ],
+    "allergens": [
+      {"key": "peanuts", "label": "Peanuts", "emoji": "🥜"},
+      {"key": "tree-nuts", "label": "Tree nuts", "emoji": "🌰"},
+      {"key": "shellfish", "label": "Shellfish", "emoji": "🦐"},
+      {"key": "eggs", "label": "Eggs", "emoji": "🥚"},
+      {"key": "milk", "label": "Milk", "emoji": "🥛"},
+      {"key": "soy", "label": "Soy", "emoji": "🫘"},
+      {"key": "wheat", "label": "Wheat", "emoji": "🌾"},
+      {"key": "fish", "label": "Fish", "emoji": "🐟"},
+      {"key": "sesame", "label": "Sesame", "emoji": "🫓"},
+      {"key": "celery", "label": "Celery", "emoji": "🥬"},
+      {"key": "mustard", "label": "Mustard", "emoji": "🟡"},
+      {"key": "sulphites", "label": "Sulphites", "emoji": "🍷"}
+    ],
+    "pet_species": [
+      {"key": "dog", "label": "Dog", "emoji": "🐕"},
+      {"key": "cat", "label": "Cat", "emoji": "🐈"},
+      {"key": "rabbit", "label": "Rabbit", "emoji": "🐇"},
+      {"key": "hamster", "label": "Hamster", "emoji": "🐹"},
+      {"key": "bird", "label": "Bird", "emoji": "🐦"},
+      {"key": "fish", "label": "Fish", "emoji": "🐠"},
+      {"key": "turtle", "label": "Turtle", "emoji": "🐢"},
+      {"key": "horse", "label": "Horse", "emoji": "🐴"},
+      {"key": "other", "label": "Other", "emoji": "🐾"}
+    ],
+    "peeves": [
+      {"key": "hates-calls", "label": "Hates calls", "icon": "phone-off"},
+      {"key": "hates-voice-notes", "label": "Voice notes: no", "icon": "mic-off"},
+      {"key": "slow-replier", "label": "Slow replier", "icon": "hourglass"},
+      {"key": "hates-texting", "label": "Hates texting", "icon": "message-circle-off"},
+      {"key": "no-early", "label": "Not before 10", "icon": "moon"},
+      {"key": "no-late", "label": "Not after 21", "icon": "moon"},
+      {"key": "hates-surprises", "label": "Hates surprises", "icon": "gift"},
+      {"key": "hates-lateness", "label": "Hates lateness", "icon": "clock"}
+    ],
+    "reply_speed": [
+      {"key": "instant", "label": "Instant", "icon": "zap"},
+      {"key": "hours", "label": "Within hours", "icon": "clock"},
+      {"key": "day", "label": "About a day", "icon": "calendar"},
+      {"key": "days", "label": "A few days", "icon": "hourglass"},
+      {"key": "rarely", "label": "Rarely replies", "icon": "moon"}
+    ],
+    "trust_levels": [
+      {"key": "1", "label": "Guarded"},
+      {"key": "2", "label": "Careful"},
+      {"key": "3", "label": "Trusted"},
+      {"key": "4", "label": "Close"},
+      {"key": "5", "label": "Rock-solid"}
+    ],
+    "trends": [
+      {"key": "up", "label": "Closer", "icon": "trending-up"},
+      {"key": "steady", "label": "Steady", "icon": "arrow-right"},
+      {"key": "down", "label": "Drifting", "icon": "trending-down"}
+    ],
+    "relationship_status": [
+      {"key": "single", "label": "Single", "emoji": "🧍"},
+      {"key": "dating", "label": "Dating", "emoji": "💞"},
+      {"key": "partnered", "label": "In a relationship", "emoji": "❤️"},
+      {"key": "engaged", "label": "Engaged", "emoji": "💍"},
+      {"key": "married", "label": "Married", "emoji": "💍"},
+      {"key": "separated", "label": "Separated", "emoji": "💔"},
+      {"key": "divorced", "label": "Divorced", "emoji": "📄"},
+      {"key": "widowed", "label": "Widowed", "emoji": "🕯️"},
+      {"key": "complicated", "label": "It's complicated", "emoji": "🌀"}
+    ],
+    "living": [
+      {"key": "alone", "label": "Lives alone", "emoji": "🏠"},
+      {"key": "partner", "label": "With partner", "emoji": "💑"},
+      {"key": "family", "label": "With family", "emoji": "👨‍👩‍👧"},
+      {"key": "parents", "label": "With parents", "emoji": "🏡"},
+      {"key": "flatmates", "label": "With flatmates", "emoji": "🛋️"},
+      {"key": "dorm", "label": "In a dorm", "emoji": "🎓"},
+      {"key": "abroad", "label": "Abroad", "emoji": "✈️"}
+    ],
+    "industries": [
+      {"key": "tech", "label": "Tech", "emoji": "💻"},
+      {"key": "design", "label": "Design", "emoji": "🎨"},
+      {"key": "finance", "label": "Finance", "emoji": "🏦"},
+      {"key": "health", "label": "Health", "emoji": "🩺"},
+      {"key": "education", "label": "Education", "emoji": "🎓"},
+      {"key": "law", "label": "Law", "emoji": "⚖️"},
+      {"key": "media", "label": "Media", "emoji": "📰"},
+      {"key": "construction", "label": "Construction", "emoji": "🏗️"},
+      {"key": "retail", "label": "Retail", "emoji": "🛍️"},
+      {"key": "hospitality", "label": "Hospitality", "emoji": "🍽️"},
+      {"key": "government", "label": "Government", "emoji": "🏛️"},
+      {"key": "science", "label": "Science", "emoji": "🔬"},
+      {"key": "trades", "label": "Trades", "emoji": "🔧"},
+      {"key": "transport", "label": "Transport", "emoji": "🚚"},
+      {"key": "arts", "label": "Arts", "emoji": "🎭"},
+      {"key": "other", "label": "Other", "emoji": "🧩"}
+    ],
+    "company_id_schemes": [
+      {"key": "cui", "label": "CUI", "country": "RO"},
+      {"key": "kbo", "label": "KBO", "country": "BE"},
+      {"key": "vat", "label": "VAT"},
+      {"key": "other", "label": "Other"}
+    ],
+    "company_status": [
+      {"key": "active", "label": "Active", "emoji": "\u2705"},
+      {"key": "inactive", "label": "Inactive", "emoji": "\u26d4"}
+    ],
+    "vat_status": [
+      {"key": "vat-payer", "label": "VAT payer", "emoji": "\ud83e\uddfe"},
+      {"key": "no-vat", "label": "Not a VAT payer", "emoji": "\u2796"}
+    ],
+    "gift_status": [
+      {"key": "idea", "label": "Idea", "icon": "lightbulb"},
+      {"key": "bought", "label": "Bought", "icon": "package"},
+      {"key": "given", "label": "Given", "icon": "check"}
+    ],
+    "ledger_status": [
+      {"key": "open", "label": "Open"},
+      {"key": "late", "label": "Late"},
+      {"key": "done", "label": "Done"}
+    ],
+    "ledger_direction": [
+      {"key": "they_owe", "label": "They owe you"},
+      {"key": "i_owe", "label": "You owe them"}
+    ],
+    "log_types": [
+      {"key": "met", "label": "Met", "icon": "users"},
+      {"key": "call", "label": "Call", "icon": "phone"},
+      {"key": "event", "label": "Event", "icon": "calendar-heart"},
+      {"key": "note", "label": "Note", "icon": "notebook-pen"},
+      {"key": "gift", "label": "Gift", "icon": "gift"},
+      {"key": "favour", "label": "Favour", "icon": "handshake"}
+    ],
+    "event_types": [
+      {"key": "moved", "label": "Moved", "icon": "house"},
+      {"key": "job", "label": "New job", "icon": "briefcase"},
+      {"key": "baby", "label": "Baby", "icon": "baby"},
+      {"key": "wedding", "label": "Wedding", "icon": "rings"},
+      {"key": "loss", "label": "Loss", "icon": "heart-crack"},
+      {"key": "graduated", "label": "Graduated", "icon": "graduation-cap"},
+      {"key": "health", "label": "Health", "icon": "heart-pulse"},
+      {"key": "trip", "label": "Trip", "icon": "plane"},
+      {"key": "other", "label": "Other", "icon": "star"}
+    ],
+    "channels": [
+      {"key": "whatsapp", "label": "WhatsApp", "icon": "whatsapp"},
+      {"key": "telegram", "label": "Telegram", "icon": "telegram"},
+      {"key": "signal", "label": "Signal", "icon": "signal"},
+      {"key": "imessage", "label": "iMessage", "icon": "imessage"},
+      {"key": "discord", "label": "Discord", "icon": "discord"},
+      {"key": "slack", "label": "Slack", "icon": "slack"},
+      {"key": "teams", "label": "Teams", "icon": "teams"},
+      {"key": "sms", "label": "SMS", "icon": "message-circle"},
+      {"key": "email", "label": "E-mail", "icon": "mail"},
+      {"key": "call", "label": "Calls", "icon": "phone"},
+      {"key": "in-person", "label": "In person", "icon": "users"}
+    ],
+    "heat_levels": [
+      {"key": "1", "label": "Best"},
+      {"key": "2", "label": "Good"},
+      {"key": "3", "label": "Ok"},
+      {"key": "4", "label": "Avoid"}
+    ],
+    "custom_types": [
+      {"key": "text", "label": "Text"},
+      {"key": "date", "label": "Date"},
+      {"key": "url", "label": "Link"},
+      {"key": "number", "label": "Number"},
+      {"key": "enum", "label": "Choice"}
+    ],
+    "interest_catalog": [
+      {"key": "sports", "label": "Sports", "icon": "trophy", "items": [{"key": "Football", "label": "Football", "emoji": "⚽"}, {"key": "Basketball", "label": "Basketball", "emoji": "🏀"}, {"key": "Tennis", "label": "Tennis", "emoji": "🎾"}, {"key": "Running", "label": "Running", "emoji": "🏃"}, {"key": "Cycling", "label": "Cycling", "emoji": "🚴"}, {"key": "Swimming", "label": "Swimming", "emoji": "🏊"}, {"key": "Skiing", "label": "Skiing", "emoji": "⛷️"}, {"key": "Climbing", "label": "Climbing", "emoji": "🧗"}, {"key": "Martial arts", "label": "Martial arts", "emoji": "🥋"}, {"key": "Gym", "label": "Gym", "emoji": "🏋️"}, {"key": "Golf", "label": "Golf", "emoji": "⛳"}, {"key": "Table tennis", "label": "Table tennis", "emoji": "🏓"}, {"key": "Volleyball", "label": "Volleyball", "emoji": "🏐"}, {"key": "Rugby", "label": "Rugby", "emoji": "🏉"}, {"key": "Skating", "label": "Skating", "emoji": "🛹"}, {"key": "Surfing", "label": "Surfing", "emoji": "🏄"}, {"key": "Rowing", "label": "Rowing", "emoji": "🚣"}, {"key": "Riding", "label": "Riding", "emoji": "🏇"}, {"key": "Yoga", "label": "Yoga", "emoji": "🧘"}, {"key": "Badminton", "label": "Badminton", "emoji": "🏸"}, {"key": "Boxing", "label": "Boxing", "emoji": "🥊"}, {"key": "Hockey", "label": "Hockey", "emoji": "🏒"}, {"key": "Handball", "label": "Handball", "emoji": "🤾"}, {"key": "Darts", "label": "Darts", "emoji": "🎯"}]},
+      {"key": "music", "label": "Music", "icon": "music", "items": [{"key": "Jazz", "label": "Jazz", "emoji": "🎷"}, {"key": "Rock", "label": "Rock", "emoji": "🎸"}, {"key": "Indie", "label": "Indie", "emoji": "🎧"}, {"key": "Classical", "label": "Classical", "emoji": "🎻"}, {"key": "Pop", "label": "Pop", "emoji": "🎤"}, {"key": "Piano", "label": "Piano", "emoji": "🎹"}, {"key": "Drums", "label": "Drums", "emoji": "🥁"}, {"key": "Folk", "label": "Folk", "emoji": "🪕"}, {"key": "Opera", "label": "Opera", "emoji": "🎼"}, {"key": "Electronic", "label": "Electronic", "emoji": "🎛️"}, {"key": "Metal", "label": "Metal", "emoji": "🤘"}, {"key": "Hip hop", "label": "Hip hop", "emoji": "🎶"}]},
+      {"key": "games", "label": "Games", "icon": "gamepad-2", "items": [{"key": "Video games", "label": "Video games", "emoji": "🎮"}, {"key": "Chess", "label": "Chess", "emoji": "♟️"}, {"key": "Board games", "label": "Board games", "emoji": "🎲"}, {"key": "Cards", "label": "Cards", "emoji": "🃏"}, {"key": "Puzzles", "label": "Puzzles", "emoji": "🧩"}, {"key": "Retro games", "label": "Retro games", "emoji": "🕹️"}, {"key": "Poker", "label": "Poker", "emoji": "♠️"}, {"key": "Role-playing", "label": "Role-playing", "emoji": "🐉"}]},
+      {"key": "outdoors", "label": "Outdoors", "icon": "mountain", "items": [{"key": "Hiking", "label": "Hiking", "emoji": "🥾"}, {"key": "Camping", "label": "Camping", "emoji": "⛺"}, {"key": "Fishing", "label": "Fishing", "emoji": "🎣"}, {"key": "Gardening", "label": "Gardening", "emoji": "🌿"}, {"key": "Birdwatching", "label": "Birdwatching", "emoji": "🐦"}, {"key": "Stargazing", "label": "Stargazing", "emoji": "🌌"}, {"key": "Kayaking", "label": "Kayaking", "emoji": "🛶"}, {"key": "Sailing", "label": "Sailing", "emoji": "⛵"}]},
+      {"key": "arts", "label": "Arts", "icon": "palette", "items": [{"key": "Painting", "label": "Painting", "emoji": "🎨"}, {"key": "Photography", "label": "Photography", "emoji": "📷"}, {"key": "Writing", "label": "Writing", "emoji": "✍️"}, {"key": "Theatre", "label": "Theatre", "emoji": "🎭"}, {"key": "Cinema", "label": "Cinema", "emoji": "🎬"}, {"key": "Sewing", "label": "Sewing", "emoji": "🧵"}, {"key": "Crafts", "label": "Crafts", "emoji": "🪡"}, {"key": "Dancing", "label": "Dancing", "emoji": "💃"}]},
+      {"key": "food", "label": "Food & drink", "icon": "utensils", "items": [{"key": "Cooking", "label": "Cooking", "emoji": "🍳"}, {"key": "Baking", "label": "Baking", "emoji": "🍰"}, {"key": "Wine", "label": "Wine", "emoji": "🍷"}, {"key": "Beer", "label": "Beer", "emoji": "🍺"}, {"key": "Coffee", "label": "Coffee", "emoji": "☕"}, {"key": "Tea", "label": "Tea", "emoji": "🍵"}, {"key": "Ramen", "label": "Ramen", "emoji": "🍜"}, {"key": "Cocktails", "label": "Cocktails", "emoji": "🍸"}]},
+      {"key": "mind", "label": "Mind", "icon": "brain", "items": [{"key": "Reading", "label": "Reading", "emoji": "📚"}, {"key": "Programming", "label": "Programming", "emoji": "💻"}, {"key": "Astronomy", "label": "Astronomy", "emoji": "🔭"}, {"key": "Science", "label": "Science", "emoji": "🧪"}, {"key": "History", "label": "History", "emoji": "🏛️"}, {"key": "Travel", "label": "Travel", "emoji": "🌍"}, {"key": "Languages", "label": "Languages", "emoji": "🗣️"}, {"key": "Podcasts", "label": "Podcasts", "emoji": "🎙️"}]}
+    ]
+  },
+  "fields": [
+    {"key": "nicknames", "section": "identity", "label": "Nickname", "type": "chips", "core": true, "model": "nicknames", "filled": "list", "known": true, "repeatable": true, "panel": "hero"},
+    {"key": "pronouns", "section": "identity", "label": "Pronouns", "type": "text", "max": 64, "storage": {"prop": "X-GOOSE-PRONOUNS"}, "known": true, "placeholder": "she/her", "panel": "hero", "help": "Only what they told you. Never guessed."},
+    {"key": "birthday", "section": "identity", "label": "Birthday", "type": "date", "core": true, "model": "birthday", "filled": "text", "precision": ["day", "yearless"], "known": true, "derived": "age", "placeholder": "YYYY-MM-DD or --MM-DD", "panel": "vitals"},
+    {"key": "nameday", "section": "identity", "label": "Name day", "type": "date", "precision": ["yearless"], "storage": {"prop": "X-GOOSE-NAMEDAY"}, "known": true, "suggest": "nameday", "placeholder": "--MM-DD", "panel": "vitals", "help": "Suggested from the given name (Orthodox and Catholic calendars); never saved on its own."},
+    {"key": "birthplace", "section": "identity", "label": "Birthplace", "type": "text", "max": 128, "storage": {"prop": "X-GOOSE-BIRTHPLACE"}, "known": true, "placeholder": "Chisinau", "panel": "about"},
+    {"key": "nationality", "section": "identity", "label": "Nationality", "type": "country", "repeatable": true, "max_items": 4, "storage": {"prop": "X-GOOSE-NATIONALITY"}, "params": [], "known": true, "panel": "about"},
+    {"key": "country", "section": "identity", "label": "Country", "type": "country", "repeatable": true, "max_items": 8, "storage": {"prop": "X-GOOSE-COUNTRY"}, "companion": "travel", "params": [{"key": "role", "param": "TYPE", "options": "country_roles", "default": "home"}], "known": true, "derived": "local_time", "panel": "hero", "help": "Where they live and where they are from."},
+    {"key": "addresses", "section": "identity", "label": "City", "type": "address", "core": true, "model": "addresses", "filled": "list", "known": true, "panel": "hero"},
+    {"key": "languages", "section": "identity", "label": "Languages", "type": "level-list", "repeatable": true, "max_items": 16, "storage": {"prop": "X-GOOSE-LANG"}, "catalog": "languages", "params": [{"key": "level", "param": "X-LEVEL", "options": "language_levels", "default": "", "optional": true}], "known": true, "panel": "hero", "help": "What they speak, in names, saved as ISO 639-1 codes."},
+    {"key": "looks", "section": "identity", "label": "Looks like", "type": "text", "max": 200, "storage": {"prop": "X-GOOSE-LOOKS"}, "known": true, "placeholder": "Tall, grey beard, round glasses", "panel": "about", "help": "How to recognise them."},
+    {"key": "photos", "section": "identity", "label": "Photos", "type": "photos", "core": true, "model": "photos", "filled": "list", "known": true, "repeatable": true, "panel": "hero"},
+    {"key": "tier", "section": "relationship", "label": "Tier", "type": "tier", "core": true, "model": "tier", "filled": "text", "known": true, "panel": "hero"},
+    {"key": "met", "section": "relationship", "label": "How we met", "type": "text", "max": 512, "storage": {"prop": "X-GOOSE-MET"}, "known": true, "placeholder": "At Ana's wedding, 2019", "panel": "about"},
+    {"key": "introduced_by", "section": "relationship", "label": "Introduced by", "type": "relation", "repeatable": true, "max_items": 4, "storage": {"prop": "X-GOOSE-INTRODUCED"}, "params": [{"key": "name", "param": "X-NAME", "free": true, "optional": true}], "known": true, "panel": "relations", "help": "A contact, or just a name."},
+    {"key": "since", "section": "relationship", "label": "Known since", "type": "date", "precision": ["year", "month", "day"], "storage": {"prop": "X-GOOSE-SINCE"}, "known": true, "derived": "first_contact", "merge": "earliest", "placeholder": "YYYY, YYYY-MM or YYYY-MM-DD", "panel": "vitals"},
+    {"key": "last_seen", "section": "relationship", "label": "Last seen", "type": "date", "precision": ["month", "day"], "storage": {"prop": "X-GOOSE-LASTSEEN"}, "known": true, "merge": "latest", "derived": "last_seen", "panel": "vitals", "help": "The last time you met in person. A logged meeting fills it in."},
+    {"key": "relations", "section": "relationship", "label": "Relations", "type": "relation", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-RELATED"}, "params": [{"key": "kind", "param": "TYPE", "options": "relation_kinds", "default": "friend"}, {"key": "name", "param": "X-NAME", "free": true, "optional": true}], "known": true, "panel": "relations", "help": "Another contact, or just a name."},
+    {"key": "circles", "section": "relationship", "label": "Circles", "type": "chips", "repeatable": true, "max_items": 24, "storage": {"prop": "X-GOOSE-CIRCLE"}, "known": true, "placeholder": "School, Climbing club", "panel": "relations", "suggestions": ["School", "University", "Work", "Sport", "Neighbourhood", "Family friends", "Church", "Online"]},
+    {"key": "memories", "section": "relationship", "label": "Memories", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-MEMORY"}, "known": true, "placeholder": "The Sibiu train", "panel": "next", "help": "Shared memories and inside jokes."},
+    {"key": "trust", "section": "relationship", "label": "Trust", "type": "enum", "vocab": "trust_levels", "display": "bars", "storage": {"prop": "X-GOOSE-TRUST"}, "known": true, "panel": "relations"},
+    {"key": "trend", "section": "relationship", "label": "Closeness trend", "type": "enum", "vocab": "trends", "storage": {"prop": "X-GOOSE-TREND"}, "known": true, "panel": "relations"},
+    {"key": "org", "section": "work", "label": "Organization", "type": "text", "core": true, "model": "org", "filled": "text", "known": true, "panel": "hero"},
+    {"key": "title", "section": "work", "label": "Job title", "type": "text", "core": true, "model": "title", "filled": "text", "known": true, "panel": "hero", "help": "What they do. The honorific (Dr., Prof.) is part of the name."},
+    {"key": "job_since", "section": "work", "label": "In this job since", "type": "date", "precision": ["year", "month"], "storage": {"prop": "X-GOOSE-JOBSINCE"}, "known": true, "placeholder": "YYYY or YYYY-MM", "panel": "work"},
+    {"key": "industry", "section": "work", "label": "Industry", "type": "icon-enum", "vocab": "industries", "storage": {"prop": "X-GOOSE-INDUSTRY"}, "known": true, "panel": "work"},
+    {"key": "work_history", "section": "work", "label": "Work history", "type": "entry-list", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-WORK"}, "known": true, "panel": "work", "params": [{"key": "role", "param": "X-ROLE", "free": true, "optional": true, "label": "Role"}, {"key": "from", "param": "X-FROM", "kind": "date", "optional": true, "label": "From", "precision": ["year", "month"], "identity": true}, {"key": "to", "param": "X-TO", "kind": "date", "optional": true, "label": "To", "precision": ["year", "month"]}]},
+    {"key": "education", "section": "work", "label": "Education", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-EDUCATION"}, "known": true, "placeholder": "BSc, UBB Cluj", "panel": "work"},
+    {"key": "education_history", "section": "work", "label": "Studies timeline", "type": "entry-list", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-STUDY"}, "known": true, "panel": "work", "params": [{"key": "role", "param": "X-ROLE", "free": true, "optional": true, "label": "Degree"}, {"key": "from", "param": "X-FROM", "kind": "date", "optional": true, "label": "From", "precision": ["year", "month"], "identity": true}, {"key": "to", "param": "X-TO", "kind": "date", "optional": true, "label": "To", "precision": ["year", "month"]}]},
+    {"key": "legal_name", "section": "work", "label": "Legal name", "type": "text", "max": 200, "kinds": ["business"], "storage": {"prop": "X-GOOSE-LEGALNAME"}, "known": false, "placeholder": "Acme Solutions S.R.L.", "panel": "business", "help": "As the company registry has it."},
+    {"key": "company_id", "section": "work", "label": "Company ID", "type": "entry-list", "repeatable": true, "max_items": 8, "kinds": ["business"], "storage": {"prop": "X-GOOSE-COMPANYID"}, "known": false, "panel": "business", "help": "CUI, KBO or VAT number.", "params": [{"key": "scheme", "param": "TYPE", "options": "company_id_schemes", "default": "other", "identity": true}, {"key": "country", "param": "X-COUNTRY", "free": true, "optional": true, "label": "Country"}, {"key": "checked", "param": "X-CHECKED", "kind": "date", "optional": true, "precision": ["day"], "label": "Checked"}]},
+    {"key": "company_status", "section": "work", "label": "Status", "type": "icon-enum", "vocab": "company_status", "kinds": ["business"], "storage": {"prop": "X-GOOSE-COMPANYSTATUS"}, "known": false, "panel": "business"},
+    {"key": "vat_status", "section": "work", "label": "VAT", "type": "icon-enum", "vocab": "vat_status", "kinds": ["business"], "storage": {"prop": "X-GOOSE-VATSTATUS"}, "known": false, "panel": "business"},
+    {"key": "activity", "section": "work", "label": "What they do", "type": "text", "max": 200, "kinds": ["business"], "storage": {"prop": "X-GOOSE-ACTIVITY"}, "known": false, "placeholder": "Dental clinic", "panel": "business"},
+    {"key": "opening_hours", "section": "work", "label": "Opening hours", "type": "hours", "kinds": ["business"], "storage": {"prop": "X-GOOSE-HOURS"}, "known": false, "panel": "business", "help": "Local time, Monday first."},
+    {"key": "skills", "section": "work", "label": "Skills", "type": "chips", "repeatable": true, "max_items": 48, "storage": {"prop": "X-GOOSE-SKILL"}, "known": true, "placeholder": "Figma", "panel": "work"},
+    {"key": "help", "section": "work", "label": "Can help with", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-HELP"}, "known": true, "placeholder": "Legal questions", "panel": "work"},
+    {"key": "status", "section": "life", "label": "Relationship status", "type": "icon-enum", "vocab": "relationship_status", "storage": {"prop": "X-GOOSE-STATUS"}, "known": true, "panel": "life", "group": "status"},
+    {"key": "living", "section": "life", "label": "Living situation", "type": "icon-enum", "vocab": "living", "storage": {"prop": "X-GOOSE-LIVING"}, "known": true, "panel": "life", "group": "status"},
+    {"key": "kids", "section": "life", "label": "Kids", "type": "people-list", "repeatable": true, "max_items": 16, "storage": {"prop": "X-GOOSE-KID"}, "known": true, "panel": "life", "group": "family", "icon": "baby", "params": [{"key": "year", "param": "X-YEAR", "kind": "year", "optional": true, "label": "Born"}]},
+    {"key": "pets", "section": "life", "label": "Pets", "type": "people-list", "repeatable": true, "max_items": 16, "storage": {"prop": "X-GOOSE-PET"}, "known": true, "panel": "life", "group": "family", "icon": "paw", "params": [{"key": "species", "param": "X-SPECIES", "options": "pet_species", "default": "", "optional": true, "label": "Species"}]},
+    {"key": "diet", "section": "life", "label": "Diet", "type": "icon-enum", "repeatable": true, "vocab": "diets", "max_items": 8, "storage": {"prop": "X-GOOSE-DIET"}, "known": true, "panel": "life", "group": "food"},
+    {"key": "allergies", "section": "life", "label": "Allergies", "type": "icon-enum", "repeatable": true, "vocab": "allergens", "max_items": 16, "storage": {"prop": "X-GOOSE-ALLERGY"}, "known": true, "panel": "life", "group": "food", "tone": "warn", "help": "Things never to serve."},
+    {"key": "food_likes", "section": "life", "label": "Food likes", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-FOODLIKE"}, "known": true, "placeholder": "Ramen", "panel": "life", "group": "food", "catalog": "interests"},
+    {"key": "food_dislikes", "section": "life", "label": "Food dislikes", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-FOODDISLIKE"}, "known": true, "placeholder": "Cilantro", "panel": "life", "group": "food", "tone": "warn"},
+    {"key": "drinks", "section": "life", "label": "Drinks", "type": "chips", "repeatable": true, "max_items": 24, "storage": {"prop": "X-GOOSE-DRINK"}, "known": true, "placeholder": "Negroni", "panel": "life", "group": "food", "catalog": "interests"},
+    {"key": "coffee", "section": "life", "label": "Coffee order", "type": "text", "max": 80, "storage": {"prop": "X-GOOSE-COFFEE"}, "known": true, "placeholder": "Flat white, oat", "panel": "life", "group": "food"},
+    {"key": "interests", "section": "life", "label": "Hobbies", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-INTEREST"}, "known": true, "placeholder": "climbing", "panel": "life", "group": "play", "catalog": "interests"},
+    {"key": "sports", "section": "life", "label": "Sports & teams", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-SPORT"}, "known": true, "placeholder": "FC Barcelona", "panel": "life", "group": "play", "catalog": "interests"},
+    {"key": "music", "section": "life", "label": "Music", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-MUSIC"}, "known": true, "placeholder": "Jazz", "panel": "life", "group": "media", "catalog": "interests"},
+    {"key": "books", "section": "life", "label": "Books", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-BOOK"}, "known": true, "placeholder": "Dune", "panel": "life", "group": "media"},
+    {"key": "films", "section": "life", "label": "Films & series", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-FILM"}, "known": true, "placeholder": "Sci-fi", "panel": "life", "group": "media"},
+    {"key": "games", "section": "life", "label": "Games", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-GAME"}, "known": true, "placeholder": "Chess", "panel": "life", "group": "media", "catalog": "interests"},
+    {"key": "travel", "section": "life", "label": "Travel", "type": "country", "repeatable": true, "max_items": 64, "storage": {"prop": "X-GOOSE-TRAVEL"}, "editor": "companion", "known": true, "panel": "world", "group": "travel", "params": [{"key": "role", "param": "TYPE", "options": "travel_roles", "default": "visited"}]},
+    {"key": "important_dates", "section": "life", "label": "Important dates", "type": "entry-list", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-DATE"}, "known": true, "panel": "life", "group": "dates", "icon": "calendar-heart", "params": [{"key": "date", "param": "X-DATE", "kind": "date", "precision": ["day", "yearless"], "default": "", "identity": true, "label": "Date"}]},
+    {"key": "life_events", "section": "life", "label": "Life events", "type": "entry-list", "repeatable": true, "max_items": 64, "storage": {"prop": "X-GOOSE-EVENT"}, "known": true, "panel": "life", "group": "dates", "icon": "rings", "params": [{"key": "type", "param": "TYPE", "options": "event_types", "default": "other", "identity": true}, {"key": "date", "param": "X-DATE", "kind": "date", "optional": true, "precision": ["year", "month", "day"], "identity": true, "label": "Date"}]},
+    {"key": "going_through", "section": "life", "label": "Going through", "type": "chips", "repeatable": true, "max_items": 8, "storage": {"prop": "X-GOOSE-NOW"}, "known": true, "placeholder": "A divorce", "panel": "life", "group": "now", "help": "What is on their plate right now."},
+    {"key": "facts", "section": "life", "label": "Facts", "type": "facts", "core": true, "model": "note", "filled": "facts", "known": true, "panel": "facts", "help": "Things they told you, accepted from your chats."},
+    {"key": "phones", "section": "reach", "label": "Phones", "type": "typedlist", "core": true, "model": "phones", "filled": "list", "known": true, "panel": "reach"},
+    {"key": "emails", "section": "reach", "label": "E-mails", "type": "typedlist", "core": true, "model": "emails", "filled": "list", "known": true, "panel": "reach"},
+    {"key": "messengers", "section": "reach", "label": "Messengers", "type": "handle-list", "repeatable": true, "max_items": 16, "storage": {"prop": "X-GOOSE-MESSENGER"}, "params": [{"key": "network", "param": "TYPE", "options": "messengers", "default": "other"}], "known": true, "placeholder": "number or @name", "panel": "reach"},
+    {"key": "socials", "section": "reach", "label": "Social profiles", "type": "handle-list", "repeatable": true, "max_items": 16, "storage": {"prop": "X-SOCIALPROFILE"}, "params": [{"key": "network", "param": "TYPE", "options": "networks", "default": "other"}], "known": true, "placeholder": "handle or link", "panel": "reach"},
+    {"key": "channel_rank", "section": "reach", "label": "Preferred channel", "type": "rank", "vocab": "channels", "max_items": 16, "storage": {"prop": "X-GOOSE-CHANNELS"}, "known": true, "panel": "reach", "help": "Drag to order. A cross means never."},
+    {"key": "best_time", "section": "reach", "label": "Best time to reach", "type": "heatgrid", "storage": {"prop": "X-GOOSE-BESTTIME"}, "known": true, "panel": "reach", "help": "In their local time. Paint the week."},
+    {"key": "peeves", "section": "reach", "label": "Pet peeves", "type": "icon-enum", "repeatable": true, "vocab": "peeves", "max_items": 12, "storage": {"prop": "X-GOOSE-PEEVE"}, "known": true, "panel": "reach"},
+    {"key": "reply_speed", "section": "reach", "label": "Reply speed", "type": "enum", "vocab": "reply_speed", "storage": {"prop": "X-GOOSE-REPLY"}, "known": true, "panel": "reach"},
+    {"key": "url", "section": "reach", "label": "Website", "type": "text", "core": true, "model": "url", "filled": "text", "known": false, "panel": "reach"},
+    {"key": "gifts", "section": "notes", "label": "Gift ideas", "type": "entry-list", "repeatable": true, "max_items": 64, "storage": {"prop": "X-GOOSE-GIFT"}, "known": true, "panel": "gifts", "params": [{"key": "status", "param": "TYPE", "options": "gift_status", "default": "idea", "identity": false}, {"key": "date", "param": "X-DATE", "kind": "date", "optional": true, "precision": ["year", "month", "day"], "label": "Date"}, {"key": "price", "param": "X-PRICE", "free": true, "optional": true, "label": "Price"}, {"key": "occasion", "param": "X-OCCASION", "free": true, "optional": true, "label": "Occasion"}]},
+    {"key": "ledger", "section": "notes", "label": "Ledger", "type": "entry-list", "repeatable": true, "max_items": 64, "storage": {"prop": "X-GOOSE-LEDGER"}, "known": true, "panel": "ledger", "params": [{"key": "direction", "param": "X-DIR", "options": "ledger_direction", "default": "they_owe", "identity": true}, {"key": "status", "param": "TYPE", "options": "ledger_status", "default": "open", "identity": false}, {"key": "date", "param": "X-DATE", "kind": "date", "optional": true, "precision": ["year", "month", "day"], "label": "Date"}, {"key": "amount", "param": "X-AMOUNT", "free": true, "optional": true, "label": "Amount"}]},
+    {"key": "ask_about", "section": "notes", "label": "Ask about", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-ASK"}, "known": true, "placeholder": "Maria's first week", "panel": "next"},
+    {"key": "avoid", "section": "notes", "label": "Avoid", "type": "chips", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-AVOID"}, "known": true, "placeholder": "Her father", "panel": "next", "tone": "warn"},
+    {"key": "log", "section": "notes", "label": "Log", "type": "entry-list", "repeatable": true, "max_items": 500, "storage": {"prop": "X-GOOSE-LOG"}, "known": true, "panel": "log", "params": [{"key": "type", "param": "TYPE", "options": "log_types", "default": "note", "identity": true}, {"key": "date", "param": "X-DATE", "kind": "date", "optional": true, "precision": ["year", "month", "day"], "identity": true, "label": "Date"}]},
+    {"key": "custom", "section": "notes", "label": "Custom fields", "type": "custom", "repeatable": true, "max_items": 32, "storage": {"prop": "X-GOOSE-FIELD"}, "known": false, "panel": "custom"},
+    {"key": "note", "section": "notes", "label": "Note", "type": "multiline", "core": true, "model": "note", "filled": "note", "known": false, "panel": "note"}
+  ]
+}

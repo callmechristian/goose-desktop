@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""Launch the native FSearch window with private, dedicated local storage."""
+
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+HOME_DIR = Path("/home/xhr1s")
+FSEARCH = "/usr/bin/fsearch"
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def private_directory(path):
+    """Open without following symlinks; only create/chmod the final app folder."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("File search storage must use an absolute path")
+    descriptor = os.open("/", DIRECTORY_FLAGS)
+    try:
+        for component in path.parts[1:-1]:
+            following = os.open(component, DIRECTORY_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = following
+        try:
+            os.mkdir(path.name, 0o700, dir_fd=descriptor)
+        except FileExistsError:
+            pass
+        result = os.open(path.name, DIRECTORY_FLAGS, dir_fd=descriptor)
+        try:
+            if os.fstat(result).st_uid != os.getuid():
+                raise PermissionError("File search storage belongs to another user")
+            os.fchmod(result, 0o700)
+        except BaseException:
+            os.close(result)
+            raise
+        return result
+    finally:
+        os.close(descriptor)
+
+
+def private_file(directory_fd, name, required=False):
+    """Protect existing app files without reading them or following links."""
+    try:
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=directory_fd,
+        )
+    except FileNotFoundError:
+        if required:
+            raise FileNotFoundError("File search configuration is not installed")
+        return
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            raise PermissionError("File search storage contains an unsafe file")
+        os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
+
+
+def prepare_storage(home):
+    bases = {
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_DATA_HOME": home / ".local/share",
+        "XDG_STATE_HOME": home / ".local/state",
+    }
+    app_files = {
+        "XDG_CONFIG_HOME": ("fsearch.conf",),
+        "XDG_DATA_HOME": ("fsearch.db", "fsearch.db.tmp"),
+        "XDG_STATE_HOME": ("fsearch.ini",),
+    }
+    for variable, base in bases.items():
+        descriptor = private_directory(base / "fsearch")
+        try:
+            for name in app_files[variable]:
+                private_file(descriptor, name, required=name == "fsearch.conf")
+        finally:
+            os.close(descriptor)
+    return {variable: str(base) for variable, base in bases.items()}
+
+
+def main(arguments):
+    os.umask(0o077)
+    if os.getuid() == 0:
+        raise PermissionError("Open file search as your desktop user")
+    native = os.stat(FSEARCH, follow_symlinks=False)
+    if (not stat.S_ISREG(native.st_mode) or native.st_uid != 0
+            or native.st_mode & 0o022):
+        raise PermissionError("The installed file search program is not trusted")
+    environment = os.environ.copy()
+    environment.update(prepare_storage(HOME_DIR))
+    # Execute directly: search strings and options are never evaluated by a shell.
+    os.execve(FSEARCH, [FSEARCH, *arguments], environment)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as error:
+        message = f"File search could not start: {error}"
+        print(message, file=sys.stderr)
+        try:
+            subprocess.run(
+                ["/usr/bin/notify-send", "File search", message],
+                check=False, timeout=3, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
+        except subprocess.TimeoutExpired:
+            pass
+        sys.exit(1)

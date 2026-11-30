@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=GoOSe Task Manager
+GenericName=Task Manager
+Comment=See what's running and end tasks
+Exec=/home/xhr1s/.local/bin/desktop-taskmanager
+Icon=activity
+Terminal=false
+Categories=System;Monitor;
+Keywords=task;manager;processes;kill;end;cpu;memory;gpu;performance;activity;
+StartupWMClass=goose-taskmanager
+StartupNotify=true

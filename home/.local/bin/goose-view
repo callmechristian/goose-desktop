@@ -1,0 +1,1902 @@
+#!/usr/bin/python3 -I
+"""goose-view: the command line of the GoOSe image viewer (goose-viewer, a resident Quickshell).
+
+  goose-view [FILE...]          open images in the viewer; starts the resident when it is not running
+                                (`uwsm app -- quickshell --no-duplicate --path ~/.local/lib/goose-viewer/shell.qml`),
+                                waits a few seconds for its IPC, calls `viewer open` and raises the viewer's
+                                window (only that one). Without files a
+                                native picker asks. When the viewer cannot start, swayimg opens the files.
+  goose-view helper SUBCOMMAND  one file action of the viewer. Each prints ONE JSON object on stdout and
+                                exits 0 (ok), 2 (refused or not found; the reason on stderr, shown as is
+                                by the UI) or 1 (error).
+
+    list PATH [--sort name|date|mtime]   {"paths": [...], "index": N}: the images in PATH's folder
+    info PATH                            size, mime, EXIF (taken, camera, lens, fnumber, ...), GPS
+    copy-image PATH                      clipboard = the image (PNG and JPEG as they are, the rest as PNG)
+    copy-path PATH                       clipboard = the path as text
+    copy-file PATH...                    clipboard = text/uri-list, one URI per line (for chats and browsers)
+    copy-for-files PATH...               clipboard = x-special/gnome-copied-files (for pasting into a folder)
+    trash PATH [--expect SIZE,MTIME_NS]  {"token": "..."} via `gio trash`; with --expect, refused (exit 2) unless the file
+                                         still has that size and mtime (save-edit's "stamp": Undo trashes only its own file)
+    untrash TOKEN [--check]              {"path": "..."}: back where it was, never over another file; --check only says whether
+                                         it could be (the old place may be taken: not looked at)
+    rename PATH NEWNAME                  {"path": "..."}
+    save-edit SPEC                       {"path","mode","width","height","stamp"[,"token"]}: the Edit screen's result (see SAVE_EDIT)
+    show-in-folder PATH                  org.freedesktop.FileManager1.ShowItems (falls back to the folder)
+    apps PATH                            {"apps": [{"id","name","icon"}]} registered for the file's type
+    open-with DESKTOP_ID PATH            launch that app on the file
+    send-targets                         {"phone": {"name"}|null, "gaggle": bool, "email": bool}: what "Send to" can reach now
+    gaggle-chats                         {"chats": [{"id","name","kind","networks","last_at","unread"}]}: recent people and groups
+    gaggle-send TARGET_ID [--text TEXT] PATH...   send the photos (the text with the first) to a Gaggle person or chat
+    phone-send PATH...                   send the files to the paired phone (KDE Connect, desktop-phone)
+    email PATH...                        a new Mailgoose message with the files attached (detached, answers at once)
+
+Nothing here follows instructions found in a file's contents, nothing goes through a shell, and every
+path must be a regular readable image file.
+
+COPY_FILE / COPY_FOR_FILES: wl-copy offers exactly one type per call, so each command offers one type.
+copy-file offers text/uri-list (what chats and browsers take); copy-for-files offers
+x-special/gnome-copied-files, "copy" and then the URIs a line each (what Thunar 4.20 pastes; it ignores a
+uri-list), what a folder's Paste takes. Both take several paths (the grid copies a
+selection) and refuse if any is not an image. copy-file: one URI per line, CRLF-terminated, in the order given.
+
+SAVE_EDIT: SPEC is ONE argument, a JSON object {"source", "size" {w,h} (the oriented size the editor used; refused
+when the helper's own autorot + turn + mirror gives another size: Qt and vips can disagree about an orientation tag),
+"quarter" 0..3 clockwise, "flip", "crop" {x,y,w,h}|null, "blurs" [{x,y,w,h}] (in cropped pixels), "overlay" (a PNG in
+$XDG_RUNTIME_DIR/goose-viewer/edit-*.png, deleted after use)|null, "mode" "copy"|"overwrite"}. The vips CLI does:
+autorot, turn, mirror, blur (pixelate + soften inside the rects), crop, overlay, save. A save with a blur or a
+crop drops the original's EXIF/XMP/IPTC (keep=icc: vips would keep the embedded preview picture, which shows what was
+hidden); other saves keep the metadata. A copy is <stem>-edited.<ext> (-2, -3 ...), never over a file, in
+~/Pictures when the folder is read-only. An overwrite first gives the original a second name, moves it to the
+Trash (its token comes back; undo = `untrash --check TOKEN`, `trash PATH --expect SIZE,MTIME_NS`, `untrash TOKEN`),
+then replaces it; a failure anywhere leaves the original in place. It is refused when the file is not on the device
+of the home Trash (gio would use that drive's own Trash, where no token is found). Only png, jpeg, webp and tiff can
+be overwritten. The answer has "stamp", "SIZE,MTIME_NS" of the file written, for Undo's --expect.
+"""
+import argparse
+import errno
+import fcntl
+import http.client
+import io
+import ipaddress
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import quote, unquote
+
+QUICKSHELL = '/usr/bin/quickshell'
+UWSM = '/usr/bin/uwsm'
+SWAYIMG = '/usr/bin/swayimg'
+WL_COPY = '/usr/bin/wl-copy'
+GIO = '/usr/bin/gio'
+HYPRCTL = '/usr/bin/hyprctl'
+VIEWER_CLASS = 'goose-viewer'
+VIPS = '/usr/bin/vips'
+VIPSHEADER = '/usr/bin/vipsheader'
+# Off since 2026-11-12 10:50: an open looped (`helper list` dozens of times a second, the window kept taking focus
+# and the owner's pointer snapped back to it). Images go to swayimg until that is fixed and checked live.
+VIEWER_ENABLED = True     # back on 2026-11-12 after the loop fix (21fb310) and a live check with the owner
+STARTUP_WAIT = 3.0       # seconds the resident gets to answer after it was started
+RAISE_WAIT = 2.5         # seconds the viewer's window gets to map on a first open
+CALL_TIMEOUT = 3         # seconds one IPC call may take
+TOOL_TIMEOUT = 15        # seconds wl-copy / gio / vips may take
+EDIT_TIMEOUT = 120       # seconds one vips step of save-edit may take
+VIEWER_ID = 'goose-viewer.desktop'
+SWAYIMG_ID = 'swayimg.desktop'
+MAX_OPEN = 5000
+HELPER_COMMANDS = ('list', 'info', 'copy-image', 'copy-path', 'copy-file', 'copy-for-files', 'trash', 'untrash', 'rename',
+                   'show-in-folder', 'apps', 'open-with', 'save-edit', 'send-targets', 'gaggle-chats', 'gaggle-send',
+                   'phone-send', 'email')
+PROBE_TIMEOUT = 2.0      # seconds one send-targets probe may take (they run side by side)
+GAGGLE_CALL_TIMEOUT = 3  # seconds one quick call to the Gaggle core may take
+GAGGLE_SEND_LIMIT = 170  # seconds a whole gaggle-send may take, converting included; the viewer stops a send at 200
+GAGGLE_SEND_CALL = 30    # seconds the core gets to answer POST /v1/send (then it is asked once more, same request_id)
+GAGGLE_RETRY_CALL = 10   # ... and that second ask
+GAGGLE_WAIT = 90         # seconds the network gets to give its verdict on one message (like gagglectl send)
+PHONE_SEND_TIMEOUT = 120
+MAX_CHATS = 60
+MAX_GAGGLE_FILES = 30
+MAX_SEND_FILES = 100
+MAX_EMAIL_FILES = 50     # Mailgoose's MAX_ATTACHMENTS
+MAX_UPLOAD = 200 << 20   # the core's own upload limit
+MAX_TEXT = 4000          # characters of a caption
+TARGET_ID = re.compile(r'[pc][0-9]{1,12}')
+NETWORKS = ('whatsapp', 'telegram')
+
+EXTENSIONS = {'.png', '.jpg', '.jpeg', '.jpe', '.gif', '.webp', '.bmp', '.svg', '.tif', '.tiff', '.avif',
+              '.heic', '.heif', '.jxl', '.ico'}
+DESKTOP_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,200}\.desktop')
+TOKEN = re.compile(r'[^/\0.][^/\0]{0,250}')
+OVERLAY_NAME = re.compile(r'edit-[A-Za-z0-9._-]{1,100}\.png')
+MAX_SPEC = 1 << 20       # bytes of a save-edit SPEC
+MAX_BLURS = 200
+
+
+class Refused(Exception):
+    """Exit 2: the reason is for the person (the UI shows it as is)."""
+
+
+class Failed(Exception):
+    """Exit 1."""
+
+
+# ---------------------------------------------------------------- files
+
+def viewer_dir():
+    return str(Path.home() / '.local/lib/goose-viewer')
+
+
+def viewer_qml():
+    """The one path the resident is started with everywhere (deploy.py, the session start, this file)."""
+    return viewer_dir() + '/shell.qml'
+
+
+def pid_file():
+    base = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/{}'.format(os.getuid())
+    return Path(base) / 'goose-viewer' / 'viewer.pid'
+
+
+def check_file(path):
+    """The absolute path of a readable regular file that is an image, or Refused."""
+    if not isinstance(path, str) or not path or '\0' in path:
+        raise Refused('No file given.')
+    path = os.path.abspath(path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise Refused('That file is not there.') from None
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused('That is not a file.')
+    if not os.access(path, os.R_OK):
+        raise Refused('That file cannot be read.')
+    if mime_of(path) is None:
+        raise Refused('That is not an image.')
+    return path
+
+
+def head(path, count=64):
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(count)
+    except OSError:
+        return b''
+
+
+def mime_of(path):
+    """The image mime type from the file's first bytes (then its extension), or None."""
+    data = head(path, 512)
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data[:6] in (b'GIF87a', b'GIF89a'):
+        return 'image/gif'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    if data[:2] == b'BM':
+        return 'image/bmp'
+    if data[:4] in (b'II*\0', b'MM\0*'):
+        return 'image/tiff'
+    if data[:4] == b'\0\0\1\0':
+        return 'image/vnd.microsoft.icon'
+    if data[:2] == b'\xff\x0a' or data[:12] == b'\0\0\0\x0cJXL \r\n\x87\n':
+        return 'image/jxl'
+    if data[4:8] == b'ftyp':
+        brand = data[8:12]
+        if brand in (b'avif', b'avis'):
+            return 'image/avif'
+        if brand in (b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'heim', b'heis'):
+            return 'image/heif'
+    text = data.lstrip(b'\xef\xbb\xbf \t\r\n')
+    if Path(path).suffix.lower() == '.svg' and (text.startswith(b'<svg') or text.startswith(b'<?xml')
+                                                or text.startswith(b'<!--') or text.startswith(b'<!DOCTYPE')):
+        return 'image/svg+xml'
+    return None
+
+
+def natural_key(name):
+    return [(0, int(part), '') if part.isdigit() else (1, 0, part.casefold()) for part in re.split(r'(\d+)', name)
+            if part != ''] + [(2, 0, name)]
+
+
+def taken_epoch(path):
+    """EXIF capture time as an epoch (local time), else the modification time."""
+    taken = exif_datetime(path)
+    if taken is not None:
+        try:
+            return time.mktime(time.strptime(taken, '%Y-%m-%dT%H:%M:%S'))
+        except (ValueError, OverflowError):
+            pass
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def list_images(path, sort='name'):
+    path = os.path.abspath(path)
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    names = []
+    try:
+        for entry in os.scandir(folder):
+            if entry.name.startswith('.'):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            if Path(entry.name).suffix.lower() not in EXTENSIONS:
+                continue
+            if mime_of(entry.path) is None:
+                continue
+            names.append(entry.path)
+    except OSError:
+        raise Refused('That folder cannot be read.') from None
+    if path not in names and os.path.isfile(path) and mime_of(path) is not None:
+        names.append(path)
+    if sort == 'mtime':
+        def mtime(item):
+            try:
+                return os.stat(item).st_mtime
+            except OSError:
+                return 0.0
+        names.sort(key=lambda item: (mtime(item), natural_key(os.path.basename(item))))
+    elif sort == 'date':
+        names.sort(key=lambda item: (taken_epoch(item), natural_key(os.path.basename(item))))
+    else:
+        names.sort(key=lambda item: natural_key(os.path.basename(item)))
+    index = names.index(path) if path in names else 0
+    return {'paths': names, 'index': index}
+
+
+# ---------------------------------------------------------------- info / EXIF
+
+def pillow():
+    from PIL import Image
+    return Image
+
+
+def ratio(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def clean(value):
+    if isinstance(value, bytes):
+        value = value.decode('utf-8', 'replace')
+    if not isinstance(value, str):
+        return ''
+    return ' '.join(''.join(c if c.isprintable() else ' ' for c in value).split())
+
+
+def exif_of(image):
+    """(base, exif ifd, gps ifd) of an opened Pillow image; empty maps when it has none."""
+    try:
+        exif = image.getexif()
+        base = dict(exif)
+        try:
+            sub = dict(exif.get_ifd(0x8769))
+        except Exception:
+            sub = {}
+        try:
+            gps = dict(exif.get_ifd(0x8825))
+        except Exception:
+            gps = {}
+        return base, sub, gps
+    except Exception:
+        return {}, {}, {}
+
+
+def exif_datetime(path):
+    try:
+        with pillow().open(path) as image:
+            base, sub, _gps = exif_of(image)
+    except Exception:
+        return None
+    raw = clean(sub.get(0x9003) or sub.get(0x9004) or base.get(0x0132))
+    match = re.fullmatch(r'(\d{4}):(\d\d):(\d\d)[ T](\d\d):(\d\d):(\d\d)', raw)
+    if not match or match.group(1) == '0000':
+        return None
+    return '{}-{}-{}T{}:{}:{}'.format(*match.groups())
+
+
+def degrees(values, ref):
+    try:
+        deg, minutes, seconds = (float(v) for v in values)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    result = deg + minutes / 60 + seconds / 3600
+    return -result if clean(ref).upper() in ('S', 'W') else result
+
+
+def exposure_text(value):
+    seconds = ratio(value)
+    if not seconds or seconds <= 0:
+        return None
+    if seconds >= 1:
+        return '{:g}s'.format(round(seconds, 1))
+    return '1/{}'.format(round(1 / seconds))
+
+
+def svg_size(path):
+    text = head(path, 4096).decode('utf-8', 'replace')
+    tag = re.search(r'<svg\b[^>]*>', text, re.S)
+    if not tag:
+        return None
+    tag = tag.group(0)
+
+    def attr(name):
+        found = re.search(r'\b' + name + r'\s*=\s*["\']\s*([0-9.]+)', tag)
+        return float(found.group(1)) if found else None
+    width, height = attr('width'), attr('height')
+    if width and height:
+        return int(round(width)), int(round(height))
+    box = re.search(r'viewBox\s*=\s*["\']\s*[-0-9.]+[ ,]+[-0-9.]+[ ,]+([0-9.]+)[ ,]+([0-9.]+)', tag)
+    if box:
+        return int(round(float(box.group(1)))), int(round(float(box.group(2))))
+    return None
+
+
+def vips_size(path):
+    try:
+        sizes = [subprocess.run([VIPSHEADER, '-f', field, path], capture_output=True, text=True,
+                                timeout=TOOL_TIMEOUT, stdin=subprocess.DEVNULL).stdout
+                 for field in ('width', 'height')]
+        return int(sizes[0].strip()), int(sizes[1].strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def image_info(path):
+    mime = mime_of(path)
+    info = {'bytes': os.stat(path).st_size, 'mime': mime}
+    base = sub = gps = {}
+    size = None
+    if mime == 'image/svg+xml':
+        size = svg_size(path)
+    else:
+        try:
+            with pillow().open(path) as image:
+                size = image.size
+                base, sub, gps = exif_of(image)
+                icc = image.info.get('icc_profile')
+                if icc:
+                    try:
+                        from PIL import ImageCms
+                        name = clean(ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(icc))))
+                        if name:
+                            info['profile'] = name
+                    except Exception:
+                        pass
+        except Exception:
+            size = vips_size(path)
+    if size:
+        info['width'], info['height'] = int(size[0]), int(size[1])
+    taken = exif_datetime(path) if base or sub else None
+    if taken:
+        info['taken'] = taken
+    make, model = clean(base.get(0x010F)), clean(base.get(0x0110))
+    camera = model if model.lower().startswith(make.lower()) and model else ' '.join(p for p in (make, model) if p)
+    if camera:
+        info['camera'] = camera
+    lens = clean(sub.get(0xA434))
+    if lens:
+        info['lens'] = lens
+    fnumber = ratio(sub.get(0x829D))
+    if fnumber:
+        info['fnumber'] = round(fnumber, 1)
+    exposure = exposure_text(sub.get(0x829A))
+    if exposure:
+        info['exposure'] = exposure
+    iso = sub.get(0x8827)
+    if isinstance(iso, (tuple, list)) and iso:
+        iso = iso[0]
+    if isinstance(iso, int) and iso > 0:
+        info['iso'] = iso
+    focal = ratio(sub.get(0x920A))
+    if focal:
+        info['focal'] = round(focal, 1)
+    lat = degrees(gps.get(2), gps.get(1)) if gps.get(2) else None
+    lon = degrees(gps.get(4), gps.get(3)) if gps.get(4) else None
+    if lat is not None and lon is not None and abs(lat) <= 90 and abs(lon) <= 180:
+        info['lat'], info['lon'] = round(lat, 6), round(lon, 6)
+    return info
+
+
+# ---------------------------------------------------------------- clipboard
+
+def run_tool(argv, stdin=None, data=None):
+    """Run a helper program: no shell, bounded, its output dropped (wl-copy's forked server would
+    hold a pipe open). Failed when it cannot start or exits non-zero."""
+    try:
+        # subprocess.run takes either stdin= or input=, never both.
+        feed = {'input': data} if data is not None else {'stdin': stdin if stdin is not None else subprocess.DEVNULL}
+        done = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TOOL_TIMEOUT, **feed)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Failed('{} did not run ({})'.format(os.path.basename(argv[0]), error.__class__.__name__)) from None
+    if done.returncode != 0:
+        raise Failed('{} failed'.format(os.path.basename(argv[0])))
+
+
+def png_bytes(path):
+    """The image as PNG bytes, via Pillow and then vips."""
+    try:
+        with pillow().open(path) as image:
+            image.load()
+            if image.mode not in ('RGB', 'RGBA', 'L', 'LA', 'P', 'I;16', '1'):
+                image = image.convert('RGBA')
+            out = io.BytesIO()
+            image.save(out, 'PNG')
+            return out.getvalue()
+    except Exception:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, 'copy.png')
+        run_tool([VIPS, 'copy', path, target])
+        try:
+            return Path(target).read_bytes()
+        except OSError:
+            raise Failed('The image could not be converted.') from None
+
+
+def copy_image(path):
+    mime = mime_of(path)
+    if mime in ('image/png', 'image/jpeg'):
+        with open(path, 'rb') as handle:
+            run_tool([WL_COPY, '--type', mime], stdin=handle)
+        return {'ok': True, 'type': mime}
+    run_tool([WL_COPY, '--type', 'image/png'], data=png_bytes(path))
+    return {'ok': True, 'type': 'image/png'}
+
+
+def copy_text(text, mime):
+    run_tool([WL_COPY, '--type', mime], data=text.encode())
+    return {'ok': True, 'type': mime}
+
+
+def file_uri(path):
+    return 'file://' + quote(path, safe='/')
+
+
+# ---------------------------------------------------------------- trash
+
+def trash_dir():
+    base = os.environ.get('XDG_DATA_HOME') or str(Path.home() / '.local/share')
+    return Path(base) / 'Trash'
+
+
+def trash_infos():
+    try:
+        return {name for name in os.listdir(trash_dir() / 'info') if name.endswith('.trashinfo')}
+    except OSError:
+        return set()
+
+
+def trashinfo_path(name):
+    """The original path recorded in info/NAME.trashinfo, or None."""
+    try:
+        text = (trash_dir() / 'info' / name).read_text(errors='replace')
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith('Path='):
+            return unquote(line[5:])
+    return None
+
+
+def trash_device():
+    """The device the home Trash lives on (the nearest folder that exists, as gio decides: a file on the same
+    device goes to the home Trash, one on another drive to that drive's own .Trash-UID)."""
+    probe = str(trash_dir())
+    while not os.path.exists(probe) and probe != '/':
+        probe = os.path.dirname(probe)
+    return os.stat(probe).st_dev
+
+
+def expect_unchanged(path, expect):
+    """Refused unless `path` still is the file a save wrote: `expect` is 'SIZE,MTIME_NS' (save-edit's answer)."""
+    if expect is None:
+        return
+    match = re.fullmatch(r'(\d{1,18}),(\d{1,20})', expect or '')
+    if not match:
+        raise Refused('That check was not understood.')
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise Refused('That file is not there.') from None
+    if (info.st_size, info.st_mtime_ns) != (int(match.group(1)), int(match.group(2))):
+        raise Refused('That file was changed after it was saved, so it was left alone.')
+
+
+def trash(path, expect=None):
+    expect_unchanged(path, expect)
+    before = trash_infos()
+    run_tool([GIO, 'trash', '--', path])
+    token = ''
+    for name in sorted(trash_infos() - before):
+        if trashinfo_path(name) == path:
+            token = name[:-len('.trashinfo')]
+            break
+    return {'token': token}
+
+
+def untrash(token, check=False):
+    """Back where it was, never over another file. `check`: only say whether that would work (the old place may
+    be taken by the very file the caller is about to trash, so that is not looked at)."""
+    if not TOKEN.fullmatch(token or ''):
+        raise Refused('That deleted file is not known.')
+    info = trash_dir() / 'info' / (token + '.trashinfo')
+    held = trash_dir() / 'files' / token
+    original = trashinfo_path(token + '.trashinfo')
+    if original is None or not os.path.lexists(held):
+        raise Refused('That file is no longer in the trash.')
+    if not original.startswith('/') or '\0' in original:
+        raise Refused('Its old place is not known.')
+    if check:
+        return {'path': original, 'check': True}
+    if os.path.lexists(original):
+        raise Refused('A file with that name is already there.')
+    try:
+        os.makedirs(os.path.dirname(original), exist_ok=True)
+        try:
+            os.link(held, original)       # fails rather than overwrite
+            os.unlink(held)
+        except FileExistsError:
+            raise Refused('A file with that name is already there.') from None
+        except OSError as error:
+            if error.errno not in (errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP):
+                raise
+            if os.path.lexists(original):
+                raise Refused('A file with that name is already there.') from None
+            shutil.move(held, original)
+        try:
+            os.unlink(info)
+        except OSError:
+            pass
+    except OSError as error:
+        raise Failed('Could not restore it ({}).'.format(error.strerror or 'error')) from None
+    return {'path': original}
+
+
+# ---------------------------------------------------------------- rename
+
+def rename(path, newname):
+    name = (newname or '').strip()
+    if not name or name in ('.', '..') or '/' in name or '\0' in name or any(ord(c) < 32 for c in name):
+        raise Refused('That is not a usable name.')
+    if len(name.encode()) > 255:
+        raise Refused('That name is too long.')
+    if not os.path.splitext(name)[1]:
+        name += os.path.splitext(path)[1]
+    if name in ('.', '..') or len(name.encode()) > 255:
+        raise Refused('That is not a usable name.')
+    target = os.path.join(os.path.dirname(path), name)
+    if target == path:
+        return {'path': path}
+    if os.path.lexists(target):
+        try:
+            same = os.path.samefile(path, target)
+        except OSError:
+            same = False
+        if not same:
+            raise Refused('A file with that name already exists.')
+    try:
+        if os.path.lexists(target):
+            os.rename(path, target)       # a case-only change of the same file
+        else:
+            try:
+                os.link(path, target)     # fails rather than overwrite
+                os.unlink(path)
+            except FileExistsError:
+                raise Refused('A file with that name already exists.') from None
+            except OSError as error:
+                if error.errno not in (errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP):
+                    raise
+                if os.path.lexists(target):
+                    raise Refused('A file with that name already exists.') from None
+                os.rename(path, target)
+    except OSError as error:
+        raise Failed('Could not rename it ({}).'.format(error.strerror or 'error')) from None
+    return {'path': target}
+
+
+# ---------------------------------------------------------------- save-edit
+
+def whole_int(value):
+    """value as an int when it is a whole number (not a bool), else None."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 10 ** 9:
+        return value
+    return None
+
+
+def spec_rect(value, what):
+    if not isinstance(value, dict):
+        raise Refused('That {} was not understood.'.format(what))
+    x, y, w, h = (whole_int(value.get(key)) for key in ('x', 'y', 'w', 'h'))
+    if None in (x, y, w, h) or w < 1 or h < 1:
+        raise Refused('That {} was not understood.'.format(what))
+    return x, y, w, h
+
+
+def parse_edit(text):
+    """The checked save-edit SPEC as a dict, or Refused."""
+    if not isinstance(text, str) or len(text.encode(errors='replace')) > MAX_SPEC:
+        raise Refused('That edit is too big.')
+    try:
+        spec = json.loads(text)
+    except ValueError:
+        raise Refused('That edit was not understood.') from None
+    if not isinstance(spec, dict):
+        raise Refused('That edit was not understood.')
+    quarter = whole_int(spec.get('quarter'))
+    if quarter is None or not 0 <= quarter <= 3 or not isinstance(spec.get('flip'), bool):
+        raise Refused('That turn was not understood.')
+    if spec.get('mode') not in ('copy', 'overwrite'):
+        raise Refused('That way of saving was not understood.')
+    crop = spec.get('crop')
+    blurs = spec.get('blurs')
+    if blurs is None:
+        blurs = []
+    if not isinstance(blurs, list) or len(blurs) > MAX_BLURS:
+        raise Refused('Too many blurred areas.')
+    size = spec.get('size')
+    if size is not None:
+        if not isinstance(size, dict) or None in (whole_int(size.get('w')), whole_int(size.get('h'))):
+            raise Refused('That size was not understood.')
+        size = (size['w'], size['h'])
+    return {'source': spec.get('source'), 'size': size, 'quarter': quarter, 'flip': spec['flip'], 'mode': spec['mode'],
+            'crop': None if crop is None else spec_rect(crop, 'crop'),
+            'blurs': [spec_rect(item, 'blurred area') for item in blurs], 'overlay': spec.get('overlay')}
+
+
+def runtime_dir():
+    return os.environ.get('XDG_RUNTIME_DIR') or '/run/user/{}'.format(os.getuid())
+
+
+def overlay_place(value):
+    """The real path of an overlay inside $XDG_RUNTIME_DIR/goose-viewer/ (named edit-*.png), None for no
+    overlay, Refused for any other place. A path that passes here is deleted after the save."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or '\0' in value:
+        raise Refused('That drawing is not allowed.')
+    real = os.path.realpath(value)
+    here = os.path.realpath(os.path.join(runtime_dir(), 'goose-viewer'))
+    if os.path.dirname(real) != here or not OVERLAY_NAME.fullmatch(os.path.basename(real)):
+        raise Refused('That drawing is not allowed.')
+    return real
+
+
+def check_overlay(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise Refused('The drawing is not there.') from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or head(path, 8) != b'\x89PNG\r\n\x1a\n':
+        raise Refused('That drawing is not allowed.')
+
+
+def vips(*args):
+    """One vips CLI step: argv list, no shell, bounded. Failed when it does not finish."""
+    try:
+        done = subprocess.run([VIPS, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=EDIT_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Failed('The picture could not be edited ({}).'.format(error.__class__.__name__)) from None
+    if done.returncode != 0:
+        raise Failed('The picture could not be edited (vips {} failed).'.format(args[0]))
+
+
+def vips_field(path, field):
+    try:
+        done = subprocess.run([VIPSHEADER, '-f', field, path], capture_output=True, text=True,
+                              timeout=TOOL_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise Failed('The picture could not be read.') from None
+    if done.returncode != 0:
+        raise Failed('The picture could not be read.')
+    return done.stdout.strip()
+
+
+def vips_dims(path):
+    try:
+        return int(vips_field(path, 'width')), int(vips_field(path, 'height'))
+    except ValueError:
+        raise Failed('The picture could not be read.') from None
+
+
+def is_animated(path, mime):
+    if mime not in ('image/gif', 'image/webp', 'image/png'):
+        return False
+    try:
+        with pillow().open(path) as image:
+            return getattr(image, 'n_frames', 1) > 1
+    except Exception:
+        return False
+
+
+def edit_format(path, hides=False):
+    """(extension with its dot as spelled, vips save options, whether it can be overwritten). The options are
+    never empty: vips reads them from a trailing [...], so a real path that ends in `]` (or has a `[` in a folder
+    name) can't be mistaken for them. `hides` (a blur or a crop): keep=icc drops EXIF (its embedded preview picture
+    would still show what was hidden), XMP and IPTC, and keeps the colour profile."""
+    ext = Path(path).suffix
+    low = ext.lower()
+    keep = ['keep=icc'] if hides else []
+    if low in ('.jpg', '.jpeg', '.jpe', '.webp'):
+        return ext, '[' + ','.join(['Q=92'] + keep) + ']', True
+    if low in ('.png', '.tif', '.tiff'):
+        return ext, '[' + ','.join(keep) + ']', True
+    return '.png', '[' + ','.join(keep) + ']', False
+
+
+def pixelate(tmp, cur, width, height, rects, step):
+    """The picture with each rect pixelated on a grid that starts at the picture's top-left, then softened.
+    Pixels outside the rects stay as they are (an ifthenelse through a mask)."""
+    block = max(8, round(max(width, height) / 64))
+    cols, rows = -(-width // block), -(-height // block)
+    small, zoomed, wide, soft, out = (step() for _ in range(5))
+    vips('thumbnail_image', cur, small, str(cols), '--height', str(rows), '--size', 'force', '--no-rotate')
+    vips('zoom', small, zoomed, str(block), str(block))
+    vips('extract_area', zoomed, wide, '0', '0', str(width), str(height))
+    vips('gaussblur', wide, soft, '{:.3f}'.format(block / 3))
+    mask = bytearray(width * height)
+    for x, y, w, h in rects:
+        fill = b'\xff' * w
+        for row in range(y, y + h):
+            mask[row * width + x:row * width + x + w] = fill
+    mask_path = os.path.join(tmp, 'mask.pgm')
+    with open(mask_path, 'wb') as handle:
+        handle.write('P5\n{} {}\n255\n'.format(width, height).encode())
+        handle.write(mask)
+    vips('ifthenelse', mask_path, soft, cur, out)
+    return out
+
+
+def edit_pipeline(spec, source, overlay, tmp, target, options):
+    """Run the vips steps in tmp and save the result at `target` + options(hides); (width, height) of the result.
+    `hides`: the edit blurs or crops something away, so the file must not carry the original's metadata."""
+    counter = [0]
+
+    def step():
+        counter[0] += 1
+        return os.path.join(tmp, 's{}.v'.format(counter[0]))
+    suffix = Path(source).suffix.lower()
+    link = os.path.join(tmp, 'source' + (suffix if suffix in EXTENSIONS else ''))
+    os.symlink(source, link)          # vips reads the link: a name like `holiday[1]` is never taken for options
+    cur = step()
+    vips('autorot', link, cur)
+    if vips_field(cur, 'interpretation') == 'cmyk':
+        nxt = step()
+        vips('colourspace', cur, nxt, 'srgb')
+        cur = nxt
+    alpha = vips_field(cur, 'bands') in ('2', '4')
+    if spec['quarter']:
+        nxt = step()
+        vips('rot', cur, nxt, ('d90', 'd180', 'd270')[spec['quarter'] - 1])     # d90 is clockwise
+        cur = nxt
+    if spec['flip']:
+        nxt = step()
+        vips('flip', cur, nxt, 'horizontal')
+        cur = nxt
+    width, height = vips_dims(cur)
+    if spec['size'] is not None and spec['size'] != (width, height):
+        raise Refused("This picture's orientation couldn't be matched, so it wasn't saved.")
+    cx, cy, cw, ch = spec['crop'] or (0, 0, width, height)
+    if cx < 0 or cy < 0 or cx + cw > width or cy + ch > height:
+        raise Refused('The crop is outside the picture.')
+    if overlay:
+        check_overlay(overlay)
+        ow, oh = vips_dims(overlay)
+        if abs(ow * ch - oh * cw) > 0.01 * oh * cw:
+            raise Refused('The drawing does not fit the picture.')
+    rects = []
+    for x, y, w, h in spec['blurs']:
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, cw), min(y + h, ch)
+        if x1 > x0 and y1 > y0:
+            rects.append((cx + x0, cy + y0, x1 - x0, y1 - y0))
+    if rects:
+        cur = pixelate(tmp, cur, width, height, rects, step)
+    if (cx, cy, cw, ch) != (0, 0, width, height):
+        nxt = step()
+        vips('extract_area', cur, nxt, str(cx), str(cy), str(cw), str(ch))
+        cur = nxt
+    if overlay:
+        scaled = step()
+        if (ow, oh) == (cw, ch):
+            vips('copy', overlay, scaled)
+        else:
+            vips('thumbnail_image', overlay, scaled, str(cw), '--height', str(ch), '--size', 'force', '--no-rotate')
+        nxt = step()
+        vips('composite2', cur, scaled, nxt, 'over')
+        cur = nxt
+        if not alpha:               # composite2 always answers with an alpha band
+            nxt = step()
+            vips('extract_band', cur, nxt, '0', '--n', '3')
+            cur = nxt
+    hides = bool(spec['blurs']) or (cx, cy, cw, ch) != (0, 0, width, height)
+    vips('copy', cur, target + options(hides))
+    return cw, ch
+
+
+def edit_target_folder(source, mode):
+    folder = os.path.dirname(source)
+    if os.access(folder, os.W_OK | os.X_OK):
+        return folder
+    if mode == 'overwrite':
+        raise Refused("That folder can't be written to, so nothing was overwritten. Save a copy instead.")
+    folder = str(Path.home() / 'Pictures')
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        raise Refused("There is nowhere to save a copy: that folder can't be written to.") from None
+    if not os.access(folder, os.W_OK | os.X_OK):
+        raise Refused("There is nowhere to save a copy: that folder can't be written to.")
+    return folder
+
+
+def place_copy(temp, folder, stem, ext):
+    """Give `temp` its final name <stem>-edited<ext> (-2, -3 ... when taken) without ever clobbering."""
+    stem = stem[:150] or 'image'
+    names = [stem + '-edited' + ('-{}'.format(n) if n > 1 else '') + ext for n in range(1, 100)]
+    names += [stem + '-edited-' + os.urandom(4).hex() + ext for _ in range(5)]
+    for name in names:
+        dest = os.path.join(folder, name)
+        try:
+            os.link(temp, dest)             # fails rather than overwrite
+        except FileExistsError:
+            continue
+        except OSError as error:
+            if error.errno not in (errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP):
+                raise
+            if os.path.lexists(dest):
+                continue
+            os.rename(temp, dest)
+            return dest
+        os.unlink(temp)
+        return dest
+    raise Failed('Could not find a free name for the copy.')
+
+
+def written(path):
+    """What Undo needs to know the file is still the one that was written: "SIZE,MTIME_NS", handed back to
+    `trash --expect` as it is (a string: mtime in ns is past what a JSON number holds in JavaScript)."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        raise Failed('Could not save the edit (the file is gone).') from None
+    return {'stamp': '{},{}'.format(info.st_size, info.st_mtime_ns)}
+
+
+def restore_backup(backup, source):
+    """The original's second name goes back to its place (never over a file that is there)."""
+    try:
+        os.link(backup, source)
+    except OSError:
+        pass
+
+
+def save_edit(text):
+    spec = parse_edit(text)
+    overlay = overlay_place(spec['overlay'])      # only a path that passes is deleted below
+    tmp = temp = backup = None
+    swapped = False
+    source = None
+    try:
+        source = spec['source']
+        if not isinstance(source, str) or not os.path.isabs(source):
+            raise Refused('No file given.')
+        source = check_file(source)
+        mime = mime_of(source)
+        if mime == 'image/svg+xml':
+            raise Refused("SVG pictures can't be edited here.")
+        if is_animated(source, mime):
+            raise Refused("Animated pictures can't be edited here.")
+        ext, _, can_overwrite = edit_format(source)
+        mode = spec['mode']
+        if mode == 'overwrite' and not can_overwrite:
+            raise Refused("Only a copy can be saved for {} pictures.".format(Path(source).suffix.lower()))
+        if mode == 'overwrite' and os.stat(source).st_dev != trash_device():
+            # gio would put it in that drive's own Trash, which Undo can't find: no way back, so no overwrite
+            raise Refused("Can't keep the original in the Trash on this drive, so it wasn't overwritten. "
+                          "Save a copy instead.")
+        folder = edit_target_folder(source, mode)
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'goose-viewer'
+        try:
+            os.makedirs(cache, mode=0o700, exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix='edit-', dir=cache)
+            handle, temp = tempfile.mkstemp(prefix='.goose-edit-', suffix=ext, dir=folder)
+            os.close(handle)
+        except OSError as error:
+            raise Failed('Could not prepare the edit ({}).'.format(error.strerror or 'error')) from None
+        width, height = edit_pipeline(spec, source, overlay, tmp, temp, lambda hides: edit_format(source, hides)[1])
+        if mode == 'copy':
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(temp, 0o666 & ~umask)
+        else:
+            shutil.copymode(source, temp)
+        with open(temp, 'rb') as handle:
+            os.fsync(handle.fileno())
+        if mode == 'copy':
+            path = place_copy(temp, folder, Path(source).stem, ext)
+            temp = None
+            return dict({'path': path, 'mode': 'copy', 'width': width, 'height': height}, **written(path))
+        # Overwrite. The original keeps a second name until it is safely in the Trash (and the new file is in
+        # place), so a failure anywhere leaves the person's picture where it was.
+        backup = os.path.join(folder, '.goose-orig-' + os.urandom(6).hex() + ext)
+        try:
+            os.link(source, backup)
+        except OSError:
+            backup = None
+            raise Refused("Can't keep the original safe on this drive, so it wasn't overwritten. "
+                          "Save a copy instead.") from None
+        try:
+            token = trash(source)['token']
+        except Failed:
+            raise Refused("Couldn't keep the original in the trash, so nothing was overwritten. "
+                          "Save a copy instead.") from None
+        if not token:
+            raise Refused("Couldn't keep the original where Undo can find it, so nothing was overwritten. "
+                          "Save a copy instead.")
+        try:
+            os.replace(temp, source)
+            temp = None
+            swapped = True
+        except OSError as error:
+            try:
+                untrash(token)
+            except (Refused, Failed):
+                pass
+            raise Failed('Could not save the edit ({}).'.format(error.strerror or 'error')) from None
+        return dict({'path': source, 'mode': 'overwrite', 'width': width, 'height': height, 'token': token},
+                    **written(source))
+    except OSError as error:
+        raise Failed('Could not save the edit ({}).'.format(error.strerror or 'error')) from None
+    finally:
+        if overlay:
+            try:
+                os.unlink(overlay)
+            except OSError:
+                pass
+        if temp:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+        if backup:
+            if not swapped and not os.path.lexists(source):
+                restore_backup(backup, source)
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- file manager / apps
+
+def gio_modules():
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio, GLib
+    return Gio, GLib
+
+
+def show_in_folder(path):
+    try:
+        Gio, GLib = gio_modules()
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
+                      'org.freedesktop.FileManager1', 'ShowItems',
+                      GLib.Variant('(ass)', ([file_uri(path)], 'goose-view')), None,
+                      Gio.DBusCallFlags.NONE, 5000, None)
+        return {'ok': True, 'via': 'FileManager1'}
+    except Exception:
+        pass
+    folder = os.path.dirname(path)
+    try:
+        Gio, _ = gio_modules()
+        if Gio.AppInfo.launch_default_for_uri(file_uri(folder), None):
+            return {'ok': True, 'via': 'folder'}
+    except Exception:
+        pass
+    raise Failed('The folder could not be opened.')
+
+
+def icon_name(app):
+    try:
+        icon = app.get_icon()
+        if icon is None:
+            return ''
+        names = getattr(icon, 'get_names', None)
+        if names:
+            found = names()
+            return found[0] if found else ''
+        path = getattr(icon, 'get_file', None)
+        if path:
+            return path().get_path() or ''
+    except Exception:
+        pass
+    return ''
+
+
+def apps_for_mime(mime):
+    """Gio AppInfo objects registered for the mime type (never an Exec line parsed here)."""
+    Gio, _ = gio_modules()
+    found = list(Gio.AppInfo.get_all_for_type(mime))
+    if not any(app.get_id() == SWAYIMG_ID for app in found):
+        sway = Gio.DesktopAppInfo.new(SWAYIMG_ID)
+        if sway is not None:
+            found.append(sway)
+    return found
+
+
+def app_rows(path):
+    rows, seen = [], set()
+    for app in apps_for_mime(mime_of(path)):
+        ident = app.get_id() or ''
+        if ident == VIEWER_ID or not DESKTOP_ID.fullmatch(ident) or ident in seen:
+            continue
+        if ident != SWAYIMG_ID and not app.should_show():
+            continue
+        seen.add(ident)
+        rows.append({'id': ident, 'name': clean(app.get_display_name()) or ident, 'icon': icon_name(app)})
+    return rows
+
+
+def open_with(ident, path):
+    if not DESKTOP_ID.fullmatch(ident or ''):
+        raise Refused('That app is not known.')
+    if ident not in {row['id'] for row in app_rows(path)}:
+        raise Refused('That app does not open this kind of file.')
+    detach([UWSM, 'app', '--', ident, path])
+    return {'ok': True}
+
+
+def detach(argv):
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError as error:
+        raise Failed('{} did not start ({})'.format(os.path.basename(argv[0]), error.strerror or 'error')) from None
+
+
+# ---------------------------------------------------------------- send to (Messenger, the phone, an email)
+
+PHONE_UNREACHABLE = "Your phone isn't connected. Open KDE Connect on the phone, then try again."
+GAGGLE_DOWN = "Gaggle isn't running."
+PHONE_UNCONFIRMED = "Your phone didn't confirm in time. The files may still arrive."
+EMAIL_TOO_MANY = 'A new email can take at most {} files.'.format(MAX_EMAIL_FILES)
+
+
+def desktop_phone():
+    return str(Path.home() / '.local/bin/desktop-phone')
+
+
+def mailgoose():
+    return str(Path.home() / '.local/bin/mailgoose')
+
+
+def phone_status():
+    """desktop-phone's status JSON as a dict (its status file when it cannot answer), or None."""
+    data = None
+    try:
+        done = subprocess.run([desktop_phone(), 'status', '--json'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT)
+        data = json.loads((done.stdout or b'')[:1 << 20] or b'null')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        data = None
+    if isinstance(data, dict):
+        return data
+    try:
+        with open(os.path.join(runtime_dir(), 'desktop-phone', 'status.json'), 'rb') as handle:
+            data = json.loads(handle.read(1 << 20))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def phone_target():
+    """{"name"} of the paired AND reachable phone, else None."""
+    if not os.access(desktop_phone(), os.X_OK):
+        return None
+    data = phone_status()
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return None
+    device = data.get('device')
+    if not isinstance(device, dict) or device.get('paired') is not True or device.get('reachable') is not True:
+        return None
+    name = clean(device.get('name'))[:40] if isinstance(device.get('name'), str) else ''
+    return {'name': name}
+
+
+def send_targets():
+    """What Send to can reach right now. The probes run side by side and are short, so this answers within about
+    PROBE_TIMEOUT whatever is down."""
+    found = {}
+
+    def probe(key, work):
+        try:
+            found[key] = work()
+        except Exception:
+            found[key] = None
+
+    threads = [threading.Thread(target=probe, args=('phone', phone_target), daemon=True),
+               threading.Thread(target=probe, args=('gaggle', gaggle_alive), daemon=True)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + PROBE_TIMEOUT + 0.5
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return {'phone': found.get('phone'), 'gaggle': found.get('gaggle') is True,
+            'email': os.access(mailgoose(), os.X_OK)}
+
+
+# -- the Messenger core's local API (docs/contract.md section 4): http on a loopback address, a bearer token
+
+def gaggle_home():
+    return Path(os.environ.get('GAGGLE_HOME') or Path.home() / '.local/share/gaggle')
+
+
+def loopback_address(addr):
+    """(host, port) when `addr` is host:port with an IP literal on this computer (127.0.0.0/8 or ::1), else None. A name,
+    even localhost, is not used: what it resolves to is not ours to trust (gaggled writes 127.0.0.1)."""
+    if not isinstance(addr, str) or len(addr) > 100:
+        return None
+    host, _, port = addr.rpartition(':')
+    host = host[1:-1] if host.startswith('[') and host.endswith(']') else host
+    if not port.isdigit() or not 0 < int(port) < 65536 or not host:
+        return None
+    try:
+        if not ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        return None
+    return host, int(port)
+
+
+TOO_SLOW = 'It took too long, so it was stopped.'     # the helper's own limit (the viewer's is "That took too long.")
+UNCONFIRMED = "Gaggle didn't confirm the send. Check the chat before sending again."
+
+
+class NoAnswer(Refused):
+    """The core was reached but did not answer (in time, or the connection broke): what it was asked may have been done."""
+
+
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise Refused(TOO_SLOW)
+    return left
+
+
+class Gaggle:
+    """One client of the core. The token never leaves this object: it is not printed, logged or put in a message."""
+
+    def __init__(self):
+        try:
+            path = gaggle_home() / 'api.json'
+            info = os.stat(path)
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                raise Refused(GAGGLE_DOWN)
+            with open(path, 'rb') as handle:
+                data = json.loads(handle.read(4096))
+            addr, token = data['addr'], data['token']
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Refused(GAGGLE_DOWN) from None
+        place = loopback_address(addr)
+        if place is None:
+            raise Refused("Gaggle's address is not on this computer, so it was not used.")
+        if not isinstance(token, str) or not token or len(token) > 512 or not token.isprintable() or ' ' in token:
+            raise Refused(GAGGLE_DOWN)
+        self.host, self.port = place
+        self.token = token
+
+    def call(self, method, path, body=None, headers=None, timeout=GAGGLE_CALL_TIMEOUT):
+        """(status, parsed JSON or None). Refused when the core cannot be reached, with its own words on an error
+        answer."""
+        head = {'Authorization': 'Bearer ' + self.token, 'Accept': 'application/json'}
+        head.update(headers or {})
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=max(0.5, timeout))
+        try:
+            connection.request(method, path, body=body, headers=head)
+            reply = connection.getresponse()
+            raw = reply.read(8 << 20)
+        except (TimeoutError, ConnectionResetError, BrokenPipeError, http.client.BadStatusLine, http.client.IncompleteRead):
+            raise NoAnswer("Gaggle didn't answer in time.") from None
+        except (OSError, http.client.HTTPException):
+            raise Refused(GAGGLE_DOWN) from None
+        finally:
+            connection.close()
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            data = None
+        if reply.status >= 400:
+            message = ''
+            if isinstance(data, dict) and isinstance(data.get('error'), dict):
+                message = clean(data['error'].get('message'))[:200]
+            raise Refused(message or 'Gaggle did not accept that ({}).'.format(reply.status))
+        return reply.status, data
+
+    def json_call(self, method, path, payload=None, timeout=GAGGLE_CALL_TIMEOUT):
+        body = json.dumps(payload).encode() if payload is not None else None
+        _, data = self.call(method, path, body, {'Content-Type': 'application/json'} if body is not None else None, timeout)
+        return data
+
+    def upload(self, path, name, mime, deadline):
+        """POST /v1/media (multipart, field `file`): the media id."""
+        if os.path.getsize(path) > MAX_UPLOAD:
+            raise Refused('{} is too big to send (over 200 MB).'.format(name))
+        boundary = '----gooseview' + os.urandom(12).hex()
+        safe = ''.join(c for c in name if c.isprintable() and c not in '"\\')[:120] or 'photo'
+        head = ('--{}\r\nContent-Disposition: form-data; name="file"; filename="{}"\r\nContent-Type: {}\r\n\r\n'
+                .format(boundary, safe, mime)).encode()
+        tail = '\r\n--{}--\r\n'.format(boundary).encode()
+        with open(path, 'rb') as handle:
+            data = handle.read()
+        headers = {'Content-Type': 'multipart/form-data; boundary=' + boundary,
+                   'Content-Length': str(len(head) + len(data) + len(tail))}
+        _, media = self.call('POST', '/v1/media', [head, data, tail], headers, min(120.0, remaining(deadline)))
+        if not isinstance(media, dict) or not isinstance(media.get('id'), int) or isinstance(media.get('id'), bool):
+            raise Failed('Gaggle did not take the picture.')
+        return media['id']
+
+    def send(self, request, deadline):
+        """POST /v1/send: the pending message. When the core does not answer, the same request is made once more: the
+        core never sends one request_id twice (a repeat returns the first message), so asking again only learns what
+        became of it. Still no answer: UNCONFIRMED, the message may or may not have gone."""
+        try:
+            return self.json_call('POST', '/v1/send', request, timeout=min(GAGGLE_SEND_CALL, remaining(deadline)))
+        except NoAnswer:
+            pass
+        try:        # a little past the deadline is fine: the viewer's own limit is well beyond it
+            return self.json_call('POST', '/v1/send', request, timeout=max(2.0, min(GAGGLE_RETRY_CALL, deadline - time.monotonic())))
+        except NoAnswer:
+            raise Refused(UNCONFIRMED) from None
+        except Refused as error:
+            if str(error) == GAGGLE_DOWN:
+                raise Refused(UNCONFIRMED) from None
+            raise
+
+    def verdict(self, message, deadline):
+        """Waits for the network's verdict on a pending message, the way gagglectl send does: 'sent', or 'queued' when it
+        is still pending at the end of the wait (the core keeps it and sends it when the network answers: not a failure)."""
+        if not isinstance(message, dict) or not isinstance(message.get('id'), int):
+            raise Failed('Gaggle gave no answer.')
+        number = message['id']
+        until = min(deadline, time.monotonic() + GAGGLE_WAIT)
+        while message.get('status') == 'pending' and time.monotonic() < until:
+            time.sleep(0.3)
+            try:
+                fresh = self.json_call('GET', '/v1/messages/{}'.format(number), timeout=min(GAGGLE_CALL_TIMEOUT, remaining(deadline)))
+            except (Refused, Failed):       # the message is the core's now: not being able to ask is not a failure
+                return 'queued'
+            message = fresh if isinstance(fresh, dict) else {}
+        status = message.get('status')
+        if status == 'failed':
+            raise Refused(clean(message.get('error'))[:200] or 'The network did not accept it.')
+        if status == 'pending' or not status:
+            return 'queued'
+        return 'sent'
+
+
+def gaggle_alive():
+    """True when the core answers its status call (the Send to menu's "Gaggle isn't running" is this)."""
+    try:
+        Gaggle().json_call('GET', '/v1/status', timeout=PROBE_TIMEOUT)
+        return True
+    except (Refused, Failed):
+        return False
+
+
+def parsed_time(text):
+    """An ISO 8601 time as an epoch (0 when it is not one). The core writes nanoseconds: cut to microseconds."""
+    from datetime import datetime, timezone
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?', str(text or ''))
+    if not match:
+        return 0.0
+    base, fraction, zone = match.groups()
+    stamp = base + ('.' + fraction[:6].ljust(6, '0') if fraction else '') + ('+00:00' if zone in (None, 'Z') else zone)
+    try:
+        return datetime.fromisoformat(stamp).astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def chat_row(item):
+    """One inbox item of the people or groups tab as the viewer's row, or None."""
+    if not isinstance(item, dict):
+        return None
+    person, chat = item.get('person'), item.get('chat')
+    if item.get('type') == 'person' and isinstance(person, dict):
+        prefix, kind, ident, name = 'p', 'person', person.get('id'), person.get('display_name')
+    elif item.get('type') == 'group' and isinstance(chat, dict):
+        prefix, kind, ident, name = 'c', 'group', chat.get('id'), chat.get('title')
+    else:
+        return None
+    if not isinstance(ident, int) or isinstance(ident, bool) or ident < 1 or len(str(ident)) > 12:
+        return None
+    networks = [n for n in (item.get('networks') or []) if isinstance(n, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', n)]
+    if not networks and kind == 'group' and isinstance(chat.get('network'), str):
+        networks = [chat['network']]
+    networks.sort(key=lambda n: (NETWORKS.index(n) if n in NETWORKS else len(NETWORKS), n))
+    last, unread = item.get('last_message_at'), item.get('unread')
+    return {'id': prefix + str(ident), 'name': clean(name)[:100] or 'Unnamed', 'kind': kind, 'networks': networks,
+            'last_at': last if isinstance(last, str) else '',
+            'unread': unread if isinstance(unread, int) and not isinstance(unread, bool) and unread > 0 else 0}
+
+
+def gaggle_chats():
+    """The recent people and groups, newest first (channels are left out)."""
+    api = Gaggle()
+    rows = []
+    for tab in ('people', 'groups'):
+        data = api.json_call('GET', '/v1/inbox?tab={}&limit={}'.format(tab, MAX_CHATS))
+        items = data.get('items') if isinstance(data, dict) else None
+        for item in items if isinstance(items, list) else []:
+            row = chat_row(item)
+            if row is not None:
+                rows.append(row)
+    rows.sort(key=lambda row: parsed_time(row['last_at']), reverse=True)
+    return {'chats': rows[:MAX_CHATS]}
+
+
+def vips_step(name, source, target, *extra, deadline=None):
+    limit = TOOL_TIMEOUT * 4 if deadline is None else min(TOOL_TIMEOUT * 4, remaining(deadline))
+    try:
+        done = subprocess.run([VIPS, name, source, target, *extra], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=limit, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise Failed('The picture could not be converted.') from None
+    if done.returncode != 0:
+        raise Failed('The picture could not be converted.')
+
+
+def vips_jpeg(path, tmp, number, out, deadline=None):
+    """`path` as a JPEG (quality 90) at `out` with vips: turned upright, CMYK made sRGB, transparency flattened onto white."""
+    suffix = Path(path).suffix.lower()
+    link = os.path.join(tmp, 'source{}{}'.format(number, suffix if suffix in EXTENSIONS else ''))
+    os.symlink(path, link)          # vips reads the link: a name like `holiday[1]` is never taken for options
+    cur = os.path.join(tmp, 'turned{}.v'.format(number))
+    vips_step('autorot', link, cur, deadline=deadline)
+    if vips_field(cur, 'interpretation') == 'cmyk':
+        nxt = os.path.join(tmp, 'srgb{}.v'.format(number))
+        vips_step('colourspace', cur, nxt, 'srgb', deadline=deadline)
+        cur = nxt
+    if vips_field(cur, 'bands') in ('2', '4'):
+        nxt = os.path.join(tmp, 'flat{}.v'.format(number))
+        vips_step('flatten', cur, nxt, '--background', '255 255 255', deadline=deadline)
+        cur = nxt
+    vips_step('copy', cur, out + '[Q=90]', deadline=deadline)
+
+
+def pillow_jpeg(path, out):
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(path) as image:
+            image = ImageOps.exif_transpose(image)
+            if image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info):
+                clear = image.convert('RGBA')
+                image = Image.new('RGB', clear.size, (255, 255, 255))
+                image.paste(clear, mask=clear.getchannel('A'))
+            image.convert('RGB').save(out, 'JPEG', quality=90)
+    except Exception:
+        raise Failed('The picture could not be converted.') from None
+
+
+def sendable(path, tmp, number, deadline=None):
+    """(file to upload, its name, mime): jpeg, png and webp as they are, any other format as a JPEG (quality 90, turned
+    upright, flattened onto white) made in `tmp`. Converting gets at most the time left before `deadline`."""
+    mime = mime_of(path)
+    if mime in ('image/jpeg', 'image/png', 'image/webp'):
+        return path, os.path.basename(path), mime
+    out = os.path.join(tmp, 'photo{}.jpg'.format(number))
+    try:
+        vips_jpeg(path, tmp, number, out, deadline)
+    except Failed:
+        if deadline is not None:
+            remaining(deadline)         # out of time: no second try with Pillow
+        try:
+            pillow_jpeg(path, out)      # a build of vips without the loader (bmp, ico) leaves it to Pillow
+        except Failed:
+            raise Refused('{} could not be converted to send it.'.format(os.path.basename(path))) from None
+    return out, (Path(path).stem[:100] or 'photo') + '.jpg', 'image/jpeg'
+
+
+def caption_text(text):
+    text = (text or '').encode('utf-8', 'replace').decode('utf-8').replace('\0', '').strip()
+    if len(text) > MAX_TEXT:
+        raise Refused('That message is too long.')
+    return text
+
+
+def stopped_text(sent, queued, total, reason):
+    """The words of a send that stopped part way: "Sent 1 of 3. <reason>" (and what is still on its way)."""
+    text = 'Sent {} of {}. {}'.format(sent, total, reason)
+    if queued:
+        text += ' {}.'.format('1 is still on its way' if queued == 1 else '{} are still on their way'.format(queued))
+    return text
+
+
+def raise_on_term(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def gaggle_send(target, text, paths):
+    """Sends each photo to the person or chat, the text with the first. {"sent": n, "total": m}, plus "queued": q when q
+    of them were still pending at the end of the wait (the core keeps them and sends them when the network answers:
+    exactly once, by request_id, so they are not failures and must not be sent again). A failure after some went is
+    Refused with "Sent k of m. <reason>". The deadline covers everything, converting included; SIGTERM (the viewer's
+    limit) unwinds through the `finally` so the converted copies are removed."""
+    if not TARGET_ID.fullmatch(target or ''):
+        raise Refused('That conversation is not known.')
+    deadline = time.monotonic() + GAGGLE_SEND_LIMIT
+    text = caption_text(text)
+    if len(paths) > MAX_GAGGLE_FILES:
+        raise Refused('Send up to {} photos to Gaggle at a time.'.format(MAX_GAGGLE_FILES))
+    files = [check_file(p) for p in paths]
+    for path in files:       # before anything goes out: one animated picture stops the whole send
+        if is_animated(path, mime_of(path)):
+            raise Refused("Animated pictures can't be sent to Gaggle yet.")
+    api = Gaggle()
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'goose-viewer'
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, raise_on_term)
+    tmp = None
+    sent = queued = 0
+    try:
+        try:
+            os.makedirs(cache, mode=0o700, exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix='send-', dir=cache)        # 0700
+        except OSError as error:
+            raise Failed('Could not prepare the photos ({}).'.format(error.strerror or 'error')) from None
+        for number, path in enumerate(files):
+            try:
+                ready, name, mime = sendable(path, tmp, number, deadline)
+                request = {'request_id': os.urandom(16).hex(), 'media_id': api.upload(ready, name, mime, deadline)}
+                request['person_id' if target[0] == 'p' else 'chat_id'] = int(target[1:])
+                if text and number == 0:
+                    request['text'] = text
+                state = api.verdict(api.send(request, deadline), deadline)
+            except OSError as error:
+                reason = 'Could not read {} ({}).'.format(os.path.basename(path), error.strerror or 'error')
+                raise Refused(stopped_text(sent, queued, len(files), reason) if sent or queued else reason) from None
+            except (Refused, Failed) as error:
+                if sent or queued:
+                    raise Refused(stopped_text(sent, queued, len(files), error)) from None
+                raise
+            if state == 'queued':
+                queued += 1
+            else:
+                sent += 1
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+    answer = {'sent': sent, 'total': len(files)}
+    if queued:
+        answer['queued'] = queued
+    return answer
+
+
+def phone_send(paths):
+    """The files to the paired phone with `desktop-phone send`."""
+    files = [check_file(p) for p in paths]
+    if len(files) > MAX_SEND_FILES:
+        raise Refused('Send up to {} files at a time.'.format(MAX_SEND_FILES))
+    if not os.access(desktop_phone(), os.X_OK):
+        raise Refused('Phone sharing is not set up on this computer.')
+    try:
+        done = subprocess.run([desktop_phone(), 'send', *files], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=PHONE_SEND_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        raise Failed(PHONE_UNCONFIRMED) from None
+    if done.returncode == 3:
+        raise Refused(PHONE_UNREACHABLE)
+    if done.returncode != 0:
+        raise Failed('KDE Connect did not take the files.')
+    return {'sent': len(files)}
+
+
+def email(paths):
+    """A new Mailgoose message with the files attached: started detached in its own app scope, answered at once."""
+    if len(paths) > MAX_EMAIL_FILES:        # Mailgoose refuses more, after the viewer said "Opening a new email"
+        raise Refused(EMAIL_TOO_MANY)
+    files = [check_file(p) for p in paths]
+    program = mailgoose()
+    if not os.access(program, os.X_OK):
+        raise Refused("Mailgoose isn't installed.")
+    argv = [UWSM, 'app', '--', program, 'gui', '--compose']
+    for path in files:
+        argv += ['--attach', path]
+    detach(argv)
+    return {'started': True}
+
+
+# ---------------------------------------------------------------- the resident
+
+def cmdline_of(pid):
+    """The argv of one of this user's processes, or None."""
+    try:
+        if os.stat('/proc/{}'.format(pid)).st_uid != os.getuid():
+            return None
+        return Path('/proc/{}/cmdline'.format(pid)).read_bytes().decode(errors='replace').split('\0')
+    except OSError:
+        return None
+
+
+def pid_from_file():
+    """The pid the resident wrote (line 1; line 2 must say `viewer`), when it is alive, ours and still a
+    quickshell of the viewer; else None."""
+    try:
+        lines = pid_file().read_text().splitlines()
+    except (OSError, ValueError):
+        return None
+    if len(lines) < 2 or lines[1].strip() != 'viewer' or not lines[0].strip().isdigit():
+        return None
+    pid = int(lines[0].strip())
+    if pid < 2:
+        return None
+    argv = cmdline_of(pid)
+    if not argv or os.path.basename(argv[0]) != 'quickshell' or not any('goose-viewer' in a for a in argv[1:]):
+        return None
+    return pid
+
+
+def find_resident():
+    """The pid of this user's goose-viewer resident: the pid file first, then a scan of /proc for a
+    quickshell whose --path is the viewer's shell.qml (or its folder, in either spelling). Found by command
+    line, never by Quickshell's by-path index."""
+    pid = pid_from_file()
+    if pid is not None:
+        return pid
+    forms = {viewer_qml(), viewer_dir()}
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        argv = cmdline_of(name)
+        if not argv or os.path.basename(argv[0]) != 'quickshell':
+            continue
+        for flag, value in zip(argv, argv[1:]):
+            if flag in ('--path', '-p') and (value.rstrip('/') in forms or os.path.realpath(value) == os.path.realpath(viewer_qml())):
+                return int(name)
+    return None
+
+
+class IpcTimeout(Exception):
+    """An IPC call that did not answer in time: the resident may or may not have acted on it."""
+
+
+def ipc(pid, *args):
+    """stdout of `quickshell ipc --pid PID ARGS`; None when the call failed cleanly (quickshell could not run it or
+    exited non-zero: nothing was accepted); IpcTimeout when it did not answer in time (it may have been accepted)."""
+    try:
+        done = subprocess.run([QUICKSHELL, 'ipc', '--pid', str(pid), *args], capture_output=True, text=True,
+                              timeout=CALL_TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise IpcTimeout() from None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def answers(pid):
+    try:
+        out = ipc(pid, 'show')
+    except IpcTimeout:
+        return False
+    return out is not None and re.search(r'\btarget\s+viewer\b', out) is not None
+
+
+def start_resident():
+    detach([UWSM, 'app', '--', QUICKSHELL, '--no-duplicate', '--path', viewer_qml()])
+
+
+def start_lock():
+    """An exclusive lock held while one goose-view finds, starts and waits for the resident: two opens at the same
+    moment must never start two residents (`--no-duplicate` loses that race; it happened 2026-11-12)."""
+    folder = pid_file().parent
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder / 'start.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def resident_ready():
+    """The pid of a resident whose IPC answers; starts one when none runs (one goose-view at a time). None after
+    STARTUP_WAIT, and never a second resident beside one that does not answer."""
+    lock = start_lock()
+    try:
+        return find_or_start_resident()
+    finally:
+        os.close(lock)
+
+
+def find_or_start_resident():
+    pid = find_resident()
+    if pid is not None and answers(pid):
+        return pid
+    if pid is None:
+        try:
+            start_resident()
+        except Failed:
+            return None
+    deadline = time.monotonic() + STARTUP_WAIT
+    while time.monotonic() < deadline:
+        pid = find_resident()
+        if pid is not None and answers(pid):
+            return pid
+        time.sleep(0.1)
+    return None
+
+
+def place_on_active_monitor():
+    """Ask Hyprland to map the viewer's next window on the monitor the owner is on (viewer-place.lua). Without it
+    the window lands where the resident was started from (initial workspace tracking). Best effort: a failure only
+    means the window opens where Hyprland puts it."""
+    try:
+        subprocess.run([HYPRCTL, 'repl', 'return desktop_viewer_place and desktop_viewer_place:place_on_active() or "MISSING"'],
+                       capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def raise_window(pid):
+    """Focus (and so raise) the viewer's window: the client of class goose-viewer that Hyprland has mapped, the
+    way desktop-taskmanager does it. A first open waits briefly for the window to map. Only that window is
+    ever touched. A window that already has the focus (focusHistoryID 0) is left alone: every focus dispatch makes
+    Hyprland warp the pointer to the window's centre. True when the window has the focus or the dispatch was accepted."""
+    deadline = time.monotonic() + RAISE_WAIT
+    while True:
+        try:
+            done = subprocess.run([HYPRCTL, 'clients', '-j'], capture_output=True, text=True, timeout=3,
+                                  stdin=subprocess.DEVNULL)
+            clients = json.loads(done.stdout) if done.returncode == 0 else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        mine = [c for c in clients if isinstance(c, dict) and VIEWER_CLASS in (c.get('class'), c.get('initialClass'))
+                and c.get('mapped') and re.fullmatch(r'0x[0-9a-fA-F]+', str(c.get('address', '')))]
+        if pid is not None:
+            mine.sort(key=lambda c: c.get('pid') != pid)
+        if mine:
+            if mine[0].get('focusHistoryID') == 0:
+                return True     # already the focused window: focusing it again only makes Hyprland warp the pointer to its centre
+            try:
+                done = subprocess.run([HYPRCTL, 'dispatch', 'hl.dsp.focus({window="address:' + mine[0]['address'] + '"})'],
+                                      capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return False
+            return done.returncode == 0
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def choose_images():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import GLib, Gtk
+    Gtk.init(None)
+    dialog = Gtk.FileChooserNative.new('GoOSe · Open images', None,
+                                       Gtk.FileChooserAction.OPEN, 'Open', 'Cancel')
+    dialog.set_select_multiple(True)
+    pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+    if pictures and Path(pictures).is_dir():
+        dialog.set_current_folder(pictures)
+    supported = Gtk.FileFilter()
+    supported.set_name('Images')
+    supported.add_mime_type('image/*')
+    dialog.add_filter(supported)
+    everything = Gtk.FileFilter()
+    everything.set_name('All files')
+    everything.add_pattern('*')
+    dialog.add_filter(everything)
+    response = dialog.run()
+    paths = dialog.get_filenames() if response == Gtk.ResponseType.ACCEPT else []
+    dialog.destroy()
+    return paths
+
+
+def open_images(paths):
+    paths = [os.path.abspath(p) for p in paths]
+    paths = [p for p in paths if os.path.isfile(p)][:MAX_OPEN]
+    if not paths:
+        print('goose-view: no image to open', file=sys.stderr)
+        return 1
+    if not VIEWER_ENABLED:
+        try:
+            detach([SWAYIMG, '--', *paths])
+        except Failed as error:
+            print('goose-view: {}'.format(error), file=sys.stderr)
+            return 1
+        return 0
+    pid = resident_ready()
+    if pid is not None:
+        # The resident answered, so from here on it is the only viewer: a window is opened by it or by nobody. A
+        # swayimg beside it ("two windows", 2026-11-12) happens only when the resident definitely refused.
+        place_on_active_monitor()
+        payload = json.dumps({'paths': paths, 'index': 0}, ensure_ascii=False)
+        try:
+            out = ipc(pid, 'call', 'viewer', 'open', payload)
+        except IpcTimeout:
+            print('goose-view: the viewer did not answer in time; not opening a second window', file=sys.stderr)
+            return 1
+        if out is not None and out.strip() != 'invalid':
+            raise_window(pid)
+            return 0
+    # The viewer cannot be reached or refused the request: never leave the owner with nothing.
+    try:
+        detach([SWAYIMG, '--', *paths])
+    except Failed as error:
+        print('goose-view: {}'.format(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+def helper(args):
+    cmd = args.cmd
+    if cmd == 'untrash':
+        return untrash(args.token, args.check)
+    if cmd == 'save-edit':
+        return save_edit(args.spec)
+    if cmd == 'send-targets':
+        return send_targets()
+    if cmd == 'gaggle-chats':
+        return gaggle_chats()
+    if cmd == 'gaggle-send':
+        return gaggle_send(args.target, args.text, args.paths)
+    if cmd == 'phone-send':
+        return phone_send(args.paths)
+    if cmd == 'email':
+        return email(args.paths)
+    if cmd == 'list':
+        if os.path.isdir(args.path):
+            return list_images(args.path, args.sort)
+        return list_images(check_file(args.path), args.sort)
+    if cmd == 'copy-file':
+        uris = ''.join(file_uri(check_file(p)) + '\r\n' for p in args.paths)
+        return copy_text(uris, 'text/uri-list')
+    if cmd == 'copy-for-files':
+        uris = [file_uri(check_file(p)) for p in args.paths]
+        return copy_text('copy\n' + '\n'.join(uris), 'x-special/gnome-copied-files')
+    path = check_file(args.path)
+    if cmd == 'info':
+        return image_info(path)
+    if cmd == 'copy-image':
+        return copy_image(path)
+    if cmd == 'copy-path':
+        return copy_text(path, 'text/plain;charset=utf-8')
+    if cmd == 'trash':
+        return trash(path, args.expect)
+    if cmd == 'rename':
+        return rename(path, args.newname)
+    if cmd == 'show-in-folder':
+        return show_in_folder(path)
+    if cmd == 'apps':
+        return {'apps': app_rows(path)}
+    if cmd == 'open-with':
+        return open_with(args.desktop_id, path)
+    raise Failed('unknown helper')
+
+
+def glue_text(argv):
+    """`--text VALUE` as `--text=VALUE`: argparse takes a VALUE that starts with a dash (a caption like "-3 degrees") for
+    an option of its own. What follows a lone `--` is left as it is."""
+    out = []
+    at = 0
+    while at < len(argv):
+        if argv[at] == '--':
+            out += argv[at:]
+            break
+        if argv[at] == '--text' and at + 1 < len(argv):
+            out.append('--text=' + argv[at + 1])
+            at += 2
+            continue
+        out.append(argv[at])
+        at += 1
+    return out
+
+
+def parser():
+    top = argparse.ArgumentParser(prog='goose-view', description='Open images in the GoOSe viewer.')
+    sub = top.add_subparsers(dest='cmd')
+    h = sub.add_parser('helper', help='one file action of the viewer')
+    actions = h.add_subparsers(dest='cmd', required=True)
+    p = actions.add_parser('list')
+    p.add_argument('path')
+    p.add_argument('--sort', choices=('name', 'date', 'mtime'), default='name')
+    for name in ('info', 'copy-image', 'copy-path', 'show-in-folder', 'apps'):
+        actions.add_parser(name).add_argument('path')
+    actions.add_parser('copy-file').add_argument('paths', nargs='+')
+    actions.add_parser('copy-for-files').add_argument('paths', nargs='+')
+    p = actions.add_parser('trash')
+    p.add_argument('path')
+    p.add_argument('--expect', metavar='SIZE,MTIME_NS')
+    p = actions.add_parser('untrash')
+    p.add_argument('token')
+    p.add_argument('--check', action='store_true')
+    actions.add_parser('save-edit').add_argument('spec')
+    actions.add_parser('send-targets')
+    actions.add_parser('gaggle-chats')
+    p = actions.add_parser('gaggle-send')
+    p.add_argument('target')
+    p.add_argument('--text', default='')
+    p.add_argument('paths', nargs='+')
+    actions.add_parser('phone-send').add_argument('paths', nargs='+')
+    actions.add_parser('email').add_argument('paths', nargs='+')
+    p = actions.add_parser('rename')
+    p.add_argument('path')
+    p.add_argument('newname')
+    p = actions.add_parser('open-with')
+    p.add_argument('desktop_id')
+    p.add_argument('path')
+    return top
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == 'helper':
+        if argv[1:2] == ['gaggle-send']:
+            argv = glue_text(argv)
+        try:
+            args = parser().parse_args(argv)
+        except SystemExit as error:     # argparse refused the arguments (it said why on stderr)
+            return error.code if isinstance(error.code, int) and error.code else 2
+        try:
+            result = helper(args)
+        except Refused as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        except Failed as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        except Exception as error:      # a bug must not look like a refusal
+            print('goose-view: {}'.format(error.__class__.__name__), file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if argv and argv[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0
+    if argv and argv[0] == '--':
+        argv = argv[1:]
+    elif argv and argv[0] in HELPER_COMMANDS and not os.path.exists(argv[0]):
+        # `goose-view list FILE` (the viewer forgetting the word `helper`) once opened FILE again, in a loop.
+        print('goose-view: {} is a helper command; run it as `goose-view helper {}`'.format(argv[0], argv[0]), file=sys.stderr)
+        return 2
+    paths = argv
+    if not paths:
+        paths = choose_images()
+    if not paths:
+        return 0
+    return open_images(paths)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

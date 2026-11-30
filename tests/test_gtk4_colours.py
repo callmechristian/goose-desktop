@@ -1,0 +1,384 @@
+"""The GTK 4 / libadwaita colour sheet (templates/gtk4-colours.css): it renders cleanly, the committed
+copy is that rendering, goose-ui-apply writes it, it uses only the kit's colours (Theme.qml tokens and
+the kit's alpha recipes), its text and accent pairs are legible, and GTK 4 parses it with no errors.
+
+Nothing touches the desktop: the renderer is imported (not run), GTK 4 parses the file in a
+subprocess with no display and a throwaway HOME.
+
+    python3 -m unittest discover -s tests          # from the repo root
+"""
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+THEME = ROOT / 'home/.local/lib/goose-style/Theme.qml'
+TEMPLATE = ROOT / 'home/.config/goose/templates/gtk4-colours.css'
+COPY = ROOT / 'home/.config/goose/gtk4-colours.css'
+APPLY = ROOT / 'home/.local/bin/goose-ui-apply'
+GTK_CSS = ROOT / 'home/.config/gtk-4.0/gtk.css'
+
+SURFACES = ('bg', 'sunken', 'surface', 'raised', 'overlay')
+
+
+def load_apply():
+    loader = importlib.machinery.SourceFileLoader('goose_ui_apply_under_test', str(APPLY))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
+
+
+def theme_tokens():
+    """name -> '#RRGGBB' for the solid tokens, and the (hex, alpha) pairs of the Qt.rgba recipes."""
+    text = THEME.read_text()
+    solid = {m.group(1): m.group(2).upper()
+             for m in re.finditer(r'property color (\w+):\s*"(#[0-9A-Fa-f]{6})"', text)}
+    pairs = set()
+    for m in re.finditer(r'Qt\.rgba\(\s*([\d.]+),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)\)', text):
+        r, g, b, a = (float(x) for x in m.groups())
+        pairs.add(('#%02X%02X%02X' % tuple(int(v * 255 + 0.5) for v in (r, g, b)), round(a, 3)))
+    return solid, pairs
+
+
+def mix(a, b, t):
+    """Theme.qml's mix(a, b, t) on two '#RRGGBB' strings."""
+    ca, cb = rgb(a), rgb(b)
+    return '#%02X%02X%02X' % tuple(int(x + (y - x) * t + 0.5) for x, y in zip(ca, cb))
+
+
+def rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def luminance(c):
+    def lin(v):
+        v /= 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(v) for v in c)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(c1, c2):
+    a, b = luminance(c1), luminance(c2)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def over(fg, alpha, bg):
+    return tuple(f * alpha + b * (1 - alpha) for f, b in zip(fg, bg))
+
+
+def strip_comments(css):
+    return re.sub(r'/\*.*?\*/', '', css, flags=re.S)
+
+
+def blocks(css):
+    """(selector, {property: value}) for every plain rule (the sheet has no nested at-rules)."""
+    out = []
+    for m in re.finditer(r'([^{}@]+)\{([^{}]*)\}', strip_comments(css)):
+        decls = {}
+        for d in m.group(2).split(';'):
+            if ':' in d:
+                k, v = d.split(':', 1)
+                decls[k.strip()] = v.strip()
+        out.append((' '.join(m.group(1).split()), decls))
+    return out
+
+
+COLOUR = re.compile(r'alpha\(\s*(#[0-9A-Fa-f]{6}|black)\s*,\s*([\d.]+)\s*\)|#[0-9A-Fa-f]{6}\b')
+
+
+def resolve(value):
+    """('#RRGGBB', alpha) for a lone colour value, or None."""
+    m = COLOUR.fullmatch(value.strip())
+    if not m:
+        return None
+    if m.group(1):
+        base = '#000000' if m.group(1) == 'black' else m.group(1).upper()
+        return base, float(m.group(2))
+    return value.strip().upper(), 1.0
+
+
+class Gtk4Colours(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.apply = load_apply()
+        cls.solid, cls.pairs = theme_tokens()
+        cls.tpl = TEMPLATE.read_text()
+        cls.copy = COPY.read_text()
+        cls.blocks = blocks(cls.copy)
+
+    def surface(self, name):
+        return rgb(self.solid[name])
+
+    def test_template_renders_without_unresolved_expressions(self):
+        a = self.apply
+        t = a.tokens(1.0, 14, 1)
+        out = a.render(self.tpl, t, 1.0, 'gtk4-colours.css')
+        self.assertNotIn('{{', out)
+        self.assertNotIn('}}', out)
+
+    def test_copy_equals_the_rendering_at_every_scale(self):
+        a = self.apply
+        for scale in (1.0, 1.25, 0.8):
+            t = a.tokens(scale, 14, 1)
+            self.assertEqual(a.render(self.tpl, t, scale, 'gtk4-colours.css'), self.copy, scale)
+
+    def test_it_is_a_goose_ui_apply_target(self):
+        self.assertIn('gtk4-colours.css', self.apply.TARGETS)
+        self.assertEqual(self.apply.TARGETS['gtk4-colours.css'],
+                         self.apply.HOME / '.config/goose/gtk4-colours.css')
+        self.assertTrue(self.copy.startswith('/* Generated by goose-ui-apply from '
+                                             '~/.config/goose/templates/gtk4-colours.css'))
+
+    def test_only_kit_colours(self):
+        solid = set(self.solid.values())
+        solid.add(mix(self.solid['danger'], self.solid['bg'], 0.16))  # dangerPressed
+        recipes = set(self.pairs) | {('#000000', 0.5), ('#000000', 0.35)}  # shadow, lineInverse
+        css = strip_comments(self.copy)
+        self.assertEqual(re.findall(r'rgba?\(|hsla?\(|hsl\(|color-mix|\bwhite\b|(?<![\w-])#[0-9A-Fa-f]{3}\b(?![0-9A-Fa-f])', css), [])  # not an #id selector
+        for m in re.finditer(r'alpha\(\s*(#[0-9A-Fa-f]{6}|black)\s*,\s*([\d.]+)\s*\)', css):
+            base = '#000000' if m.group(1) == 'black' else m.group(1).upper()
+            self.assertIn((base, round(float(m.group(2)), 3)), recipes, m.group(0))
+        bare = re.sub(r'alpha\([^)]*\)', '', css)
+        for hexv in re.findall(r'#[0-9A-Fa-f]{6}\b', bare):
+            self.assertIn(hexv.upper(), solid, hexv)
+
+    def test_every_libadwaita_name_is_covered(self):
+        want = ['accent', 'destructive', 'success', 'warning', 'error']
+        for n in want:
+            for suffix in ('bg_color', 'fg_color', 'color'):
+                self.assertIn(f'@define-color {n}_{suffix} ', self.copy)
+                self.assertIn(f'--{n}-{suffix.replace("_", "-")}: ', self.copy)
+        for n in ('window', 'view', 'headerbar', 'sidebar', 'secondary_sidebar', 'card', 'dialog', 'popover',
+                  'thumbnail'):
+            self.assertIn(f'@define-color {n}_bg_color ', self.copy)
+            self.assertIn(f'--{n.replace("_", "-")}-bg-color: ', self.copy)
+        # The accent is the kit's, not libadwaita's blue.
+        self.assertIn('@define-color accent_bg_color #D98B5F;', self.copy)
+        self.assertNotIn('3584E4', self.copy.upper())
+
+    def test_text_is_legible_on_every_fill_it_is_set_with(self):
+        checked = 0
+        for sel, d in self.blocks:
+            fg = resolve(d.get('color', ''))
+            bgv = resolve(d.get('background-color', ''))
+            if not fg or not bgv or 'disabled' in sel:
+                continue
+            for surf in SURFACES:
+                base = self.surface(surf)
+                bg = over(rgb(bgv[0]), bgv[1], base)
+                txt = over(rgb(fg[0]), fg[1], bg)
+                self.assertGreaterEqual(contrast(txt, bg), 4.5, f'{sel}: {d["color"]} on {d["background-color"]} over {surf}')
+            checked += 1
+        self.assertGreater(checked, 15)
+
+    def test_text_colours_alone_are_legible_on_every_kit_surface(self):
+        for sel, d in self.blocks:
+            fg = resolve(d.get('color', ''))
+            if not fg or 'background-color' in d or 'disabled' in sel or 'checked' in sel:
+                continue
+            # Placeholders only ever sit in a field, which the sheet fills with the sunken well.
+            for surf in (('sunken',) if 'placeholder' in sel else SURFACES):
+                base = self.surface(surf)
+                txt = over(rgb(fg[0]), fg[1], base)
+                self.assertGreaterEqual(contrast(txt, base), 4.5, f'{sel}: {d["color"]} on {surf}')
+
+    def test_accent_fills_stand_out_from_their_surfaces(self):
+        accents = [self.solid[k] for k in ('accent', 'accentHover', 'accentPressed')]
+        for hexv in accents:
+            for surf in SURFACES + ('control', 'controlHover'):
+                self.assertGreaterEqual(contrast(rgb(hexv), self.surface(surf)), 3.0, f'{hexv} on {surf}')
+        # The fills the sheet really draws with them are among these.
+        used = {resolve(d['background-color'])[0] for _, d in self.blocks
+                if 'background-color' in d and resolve(d['background-color'])
+                and resolve(d['background-color'])[1] == 1.0}
+        self.assertTrue(set(accents) <= used, set(accents) - used)
+        for key in ('danger', 'success', 'warning'):
+            for surf in SURFACES:
+                self.assertGreaterEqual(contrast(rgb(self.solid[key]), self.surface(surf)), 4.5, f'{key} on {surf}')
+
+    def test_unchecked_control_edges_are_visible(self):
+        # check/radio/switch edges are the kit's lineControl: it must read against every surface.
+        edge = next(a for h, a in self.pairs if h == '#EEEAE4' and abs(a - 0.38) < 1e-6)
+        for surf in SURFACES:
+            base = self.surface(surf)
+            self.assertGreaterEqual(contrast(over(rgb(self.solid['text']), edge, base), base), 2.9, surf)
+
+    def test_gtk4_parses_it_without_errors(self):
+        probe = (
+            'import sys, gi\n'
+            'gi.require_version("Gtk", "4.0")\n'
+            'from gi.repository import Gtk\n'
+            'errs = []\n'
+            'p = Gtk.CssProvider()\n'
+            'p.connect("parsing-error", lambda pr, sec, err: errs.append((sec.get_start_location().lines + 1, err.message)))\n'
+            'p.load_from_path(sys.argv[1])\n'
+            'print(repr(errs))\n')
+        with tempfile.TemporaryDirectory() as home:
+            env = {'PATH': os.environ.get('PATH', '/usr/bin'), 'HOME': home, 'XDG_RUNTIME_DIR': home}
+            for path in (COPY, TEMPLATE):
+                r = subprocess.run([sys.executable, '-I', '-c', probe, str(path)], env=env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), '[]', f'{path.name}: {r.stdout.strip()}')
+
+    def test_gtk_css_imports_the_sheet_last(self):
+        imports = re.findall(r'^@import url\("([^"]+)"\);', GTK_CSS.read_text(), re.M)
+        self.assertEqual(imports[-1], '../goose/gtk4-colours.css', imports)
+        self.assertEqual(imports.count('../goose/gtk4-colours.css'), 1)
+        self.assertLess(imports.index('../goose/gtk4-menus.css'), imports.index('../goose/gtk4-colours.css'))
+        for rel in imports:
+            self.assertTrue((GTK_CSS.parent / rel).is_file(), rel)
+
+    def test_gtk_css_with_its_imports_parses_without_errors(self):
+        probe = (
+            'import sys, gi\n'
+            'gi.require_version("Gtk", "4.0")\n'
+            'from gi.repository import Gtk\n'
+            'errs = []\n'
+            'p = Gtk.CssProvider()\n'
+            'p.connect("parsing-error", lambda pr, sec, err: errs.append((sec.get_start_location().lines + 1, err.message)))\n'
+            'p.load_from_path(sys.argv[1])\n'
+            'print(repr(errs))\n')
+        with tempfile.TemporaryDirectory() as home:
+            env = {'PATH': os.environ.get('PATH', '/usr/bin'), 'HOME': home, 'XDG_RUNTIME_DIR': home}
+            r = subprocess.run([sys.executable, '-I', '-c', probe, str(GTK_CSS)], env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), '[]', r.stdout.strip())
+
+    def test_parser_probe_would_catch_a_broken_sheet(self):
+        probe = ('import sys, gi\ngi.require_version("Gtk", "4.0")\nfrom gi.repository import Gtk\n'
+                 'errs = []\np = Gtk.CssProvider()\np.connect("parsing-error", lambda *a: errs.append(1))\n'
+                 'p.load_from_string("a { color: notacolour( }")\nprint(len(errs))\n')
+        with tempfile.TemporaryDirectory() as home:
+            env = {'PATH': os.environ.get('PATH', '/usr/bin'), 'HOME': home, 'XDG_RUNTIME_DIR': home}
+            r = subprocess.run([sys.executable, '-I', '-c', probe], env=env, capture_output=True, text=True, timeout=60)
+        self.assertGreater(int(r.stdout.strip() or 0), 0, r.stderr)
+
+class Gtk4SurfaceCoverage(unittest.TestCase):
+    """Round 3: the plain GTK 4 and libadwaita surfaces the Default theme paints in its own greys and
+    blues (sidebars, list rows, bars, pickers). Every fill is a Theme.qml token; no stock colour is left."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.solid, cls.pairs = theme_tokens()
+        cls.copy = COPY.read_text()
+        cls.blocks = blocks(cls.copy)
+
+    def decls(self, selector_part, prop):
+        """Every value `prop` takes in a rule whose selector list contains an item that equals/contains the text."""
+        out = []
+        for sel, d in self.blocks:
+            if prop in d and any(selector_part == item.strip() for item in sel.split(',')):
+                out.append(d[prop])
+        return out
+
+    def last(self, selector, prop):
+        vals = self.decls(selector, prop)
+        self.assertTrue(vals, f'{selector} sets no {prop}')
+        return vals[-1]
+
+    def test_sidebars_bars_and_banners_use_the_kit_surfaces(self):
+        s = self.solid
+        self.assertEqual(self.last('.sidebar', 'background-color'), s['surface'])
+        self.assertEqual(self.last('searchbar > revealer > box', 'background-color'), s['surface'])
+        self.assertEqual(self.last('actionbar > revealer > box', 'background-color'), s['surface'])
+        self.assertEqual(self.last('banner > revealer > widget', 'background-color'), s['raised'])
+        self.assertEqual(self.last('scrolledwindow > junction', 'background-color'), s['surface'])
+        self.assertEqual(self.last('list.boxed-list', 'background-color'), s['raised'])
+        self.assertEqual(self.last('.rich-list > header', 'background-color'), s['raised'])
+        self.assertEqual(self.last('infobar.action:hover > revealer > box', 'background-color'), s['control'])
+
+    def test_list_rows_are_raised_and_never_hide_selection_or_hover(self):
+        s = self.solid
+        raised = [(sel, d) for sel, d in self.blocks
+                  if 'background-color' in d and d['background-color'] == s['raised']
+                  and any(re.search(r'(^|\s)(list|listview) > row', item.strip()) for item in sel.split(','))]
+        self.assertTrue(raised)
+        for sel, d in self.blocks:
+            if 'background-color' not in d:
+                continue
+            for item in sel.split(','):
+                item = item.strip()
+                if re.search(r'(list|listview) > row$|(list|listview) > row:not', item) and 'background-color' in d:
+                    # a rule that fills rows must not apply to the selected row, and the ones that make rows
+                    # see-through must also leave hover and pressed rows to the tint rules
+                    self.assertIn(':not(:selected)', item, item)
+                    if d['background-color'] == 'transparent':
+                        self.assertIn(':not(:hover):not(:active)', item, item)
+        # the selected row stays the accent tint
+        self.assertEqual(self.last('row:selected', 'background-color'), 'alpha(#D98B5F, 0.14)')
+        self.assertEqual(self.last('gridview > child:selected', 'background-color'), 'alpha(#D98B5F, 0.14)')
+
+    def test_lists_in_popovers_stay_transparent(self):
+        sel = [x for x, d in self.blocks if 'popover.background listview:not(.inline)' in x]
+        self.assertTrue(sel)
+        for x, d in self.blocks:
+            if 'popover.background listview:not(.inline)' in x:
+                self.assertEqual(d.get('background-color'), 'transparent')
+
+    def test_calendar_selection_is_the_accent(self):
+        s = self.solid
+        self.assertEqual(self.last('calendar > grid > label.day-number:selected', 'background-color'), s['accent'])
+        self.assertEqual(self.last('calendar > grid > label.day-number:selected', 'color'), s['textOnAccent'])
+        self.assertEqual(self.last('calendar > grid > label.day-number:checked', 'background-color'), 'alpha(#D98B5F, 0.14)')
+        self.assertEqual(self.last('calendar > grid > label.today', 'box-shadow'), 'inset 0px -2px ' + s['accentText'])
+        self.assertGreaterEqual(contrast(rgb(s['textOnAccent']), rgb(s['accent'])), 4.5)
+
+    def test_colour_chooser_add_button_is_a_control(self):
+        s = self.solid
+        add = 'colorswatch#add-color-button > overlay'
+        self.assertEqual(self.last(add, 'background-color'), s['control'])
+        self.assertEqual(self.last(add, 'background-image'), 'none')
+        self.assertEqual(self.last('colorswatch#add-color-button.activatable:hover > overlay', 'background-color'), s['controlHover'])
+        self.assertEqual(self.last('colorswatch:focus:focus-visible', 'outline-color'), s['focus'])
+
+    def test_edges_are_the_kit_hairline(self):
+        line = 'alpha(#EEEAE4, 0.075)'
+        for item, prop in (('calendar', 'border-color'), ('calendar > header', 'border-color'), ('frame', 'border-color'),
+                           ('.frame', 'border-color'), ('filechooser #pathbarbox', 'border-bottom-color'),
+                           ('filechooser .dialog-action-box', 'border-top-color'),
+                           ('searchbar > revealer > box', 'border-color'), ('actionbar > revealer > box', 'border-color'),
+                           ('.boxed-list', 'border-color'), ('paned > separator', 'background-image')):
+            want = 'image(%s)' % line if prop == 'background-image' else line
+            self.assertEqual(self.last(item, prop), want, item)
+
+    def test_no_stock_blue_or_grey_remains_in_what_the_sheet_adds(self):
+        added = self.copy[self.copy.index('/* ---- 3. Plain GTK 4'):]
+        css = strip_comments(added)
+        for stock in ('#15539E', '#2D2D2D', '#313131', '#353535', '#1B1B1B', '#26A269', '#2B62A6', '#545453', '#3A3A3A'):
+            self.assertNotIn(stock, css.upper())
+
+    def test_section_three_parses_alone_and_in_the_chain_without_errors(self):
+        probe = (
+            'import sys, gi\n'
+            'gi.require_version("Gtk", "4.0")\n'
+            'from gi.repository import Gtk\n'
+            'errs = []\n'
+            'p = Gtk.CssProvider()\n'
+            'p.connect("parsing-error", lambda pr, sec, err: errs.append((sec.get_start_location().lines + 1, err.message)))\n'
+            'p.load_from_string(open(sys.argv[1]).read()[int(sys.argv[2]):])\n'
+            'print(repr(errs))\n')
+        start = self.copy.index('/* ---- 3. Plain GTK 4')
+        with tempfile.TemporaryDirectory() as home:
+            env = {'PATH': os.environ.get('PATH', '/usr/bin'), 'HOME': home, 'XDG_RUNTIME_DIR': home}
+            r = subprocess.run([sys.executable, '-I', '-c', probe, str(COPY), str(start)], env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), '[]', r.stdout.strip())
+
+
+if __name__ == '__main__':
+    unittest.main()

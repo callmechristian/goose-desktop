@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+"""Call a running Quickshell instance's IPC by pid: desktop-instance-ipc CONFIG_QML call TARGET FUNCTION [ARG...].
+
+The instance is found in `quickshell list --all --json` by its exact config_path and addressed with
+`ipc --pid`, never `--path`: Quickshell's by-path index can file one instance under another's path
+(the wallpaper once answered for the shell). Exits 1 when no instance runs that config, otherwise
+with quickshell's own status."""
+import json, os, subprocess, sys
+
+def instance_pid(config, quickshell='quickshell'):
+    try:
+        listed = json.loads(subprocess.run([quickshell, 'list', '--all', '--json'], capture_output=True,
+                                           text=True, timeout=3).stdout or '[]')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    wanted = os.path.realpath(config)
+    for item in listed if isinstance(listed, list) else []:
+        if (isinstance(item, dict) and os.path.realpath(str(item.get('config_path', ''))) == wanted
+                and type(item.get('pid')) is int and item['pid'] > 1):
+            return item['pid']
+    return None
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__.split('\n')[0], file=sys.stderr)
+        return 2
+    quickshell = os.environ.get('GOOSE_QUICKSHELL', 'quickshell')
+    pid = instance_pid(argv[0], quickshell)
+    if pid is None:
+        return 1
+    try:
+        return subprocess.run([quickshell, 'ipc', '--pid', str(pid), *argv[1:]], timeout=10).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 1
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+<action>
+	<icon>file-archive</icon>
+	<name>Extract Here</name>
+	<submenu></submenu>
+	<unique-id>goose-extract-here</unique-id>
+	<command>/usr/bin/file-roller --extract-to=%d --extract-here --force %F</command>
+	<description>Extract the archive here</description>
+	<range></range>
+	<patterns>*.zip;*.ZIP;*.zipx;*.ZIPX;*.7z;*.7Z;*.rar;*.RAR;*.tar;*.TAR;*.tar.gz;*.TAR.GZ;*.tgz;*.TGZ;*.tar.xz;*.TAR.XZ;*.txz;*.TXZ;*.tar.zst;*.TAR.ZST;*.tzst;*.TZST;*.tar.bz2;*.TAR.BZ2;*.tbz2;*.TBZ2;*.tar.bz;*.TAR.BZ;*.tbz;*.TBZ;*.tar.lz;*.TAR.LZ;*.tar.lzma;*.TAR.LZMA;*.tlz;*.TLZ;*.tar.lz4;*.TAR.LZ4;*.cab;*.CAB;*.iso;*.ISO;*.jar;*.JAR;*.apk;*.APK;*.deb;*.DEB;*.rpm;*.RPM;*.cpio;*.CPIO;*.lha;*.LHA;*.lzh;*.LZH;*.arj;*.ARJ;*.cbz;*.CBZ;*.cbr;*.CBR;*.gz;*.GZ;*.xz;*.XZ;*.zst;*.ZST;*.bz2;*.BZ2;*.bz;*.BZ;*.lz;*.LZ;*.lzma;*.LZMA;*.lz4;*.LZ4;*.z;*.Z</patterns>
+	<other-files/>
+</action>
+<action>
+	<icon>folder-search</icon>
+	<name>Extract To...</name>
+	<submenu></submenu>
+	<unique-id>goose-extract-to</unique-id>
+	<command>/usr/bin/file-roller --default-dir=%d --extract %F</command>
+	<description>Choose a folder to extract the archive into</description>
+	<range></range>
+	<patterns>*.zip;*.ZIP;*.zipx;*.ZIPX;*.7z;*.7Z;*.rar;*.RAR;*.tar;*.TAR;*.tar.gz;*.TAR.GZ;*.tgz;*.TGZ;*.tar.xz;*.TAR.XZ;*.txz;*.TXZ;*.tar.zst;*.TAR.ZST;*.tzst;*.TZST;*.tar.bz2;*.TAR.BZ2;*.tbz2;*.TBZ2;*.tar.bz;*.TAR.BZ;*.tbz;*.TBZ;*.tar.lz;*.TAR.LZ;*.tar.lzma;*.TAR.LZMA;*.tlz;*.TLZ;*.tar.lz4;*.TAR.LZ4;*.cab;*.CAB;*.iso;*.ISO;*.jar;*.JAR;*.apk;*.APK;*.deb;*.DEB;*.rpm;*.RPM;*.cpio;*.CPIO;*.lha;*.LHA;*.lzh;*.LZH;*.arj;*.ARJ;*.cbz;*.CBZ;*.cbr;*.CBR;*.gz;*.GZ;*.xz;*.XZ;*.zst;*.ZST;*.bz2;*.BZ2;*.bz;*.BZ;*.lz;*.LZ;*.lzma;*.LZMA;*.lz4;*.LZ4;*.z;*.Z</patterns>
+	<other-files/>
+</action>
+<action>
+	<icon>folder-open</icon>
+	<name>Extract Here into a Folder</name>
+	<submenu></submenu>
+	<unique-id>goose-extract-to-folder</unique-id>
+	<command>/home/xhr1s/.local/bin/goose-extract %F</command>
+	<description>Extract into a new folder here, named after the archive</description>
+	<range></range>
+	<patterns>*.zip;*.ZIP;*.zipx;*.ZIPX;*.7z;*.7Z;*.rar;*.RAR;*.tar;*.TAR;*.tar.gz;*.TAR.GZ;*.tgz;*.TGZ;*.tar.xz;*.TAR.XZ;*.txz;*.TXZ;*.tar.zst;*.TAR.ZST;*.tzst;*.TZST;*.tar.bz2;*.TAR.BZ2;*.tbz2;*.TBZ2;*.tar.bz;*.TAR.BZ;*.tbz;*.TBZ;*.tar.lz;*.TAR.LZ;*.tar.lzma;*.TAR.LZMA;*.tlz;*.TLZ;*.tar.lz4;*.TAR.LZ4;*.cab;*.CAB;*.iso;*.ISO;*.jar;*.JAR;*.apk;*.APK;*.deb;*.DEB;*.rpm;*.RPM;*.cpio;*.CPIO;*.lha;*.LHA;*.lzh;*.LZH;*.arj;*.ARJ;*.cbz;*.CBZ;*.cbr;*.CBR</patterns>
+	<other-files/>
+</action>
+<action>
+	<icon>archive</icon>
+	<name>Create Archive...</name>
+	<submenu></submenu>
+	<unique-id>goose-create-archive</unique-id>
+	<command>/usr/bin/file-roller --default-dir=%d --add %F</command>
+	<description>Pack the selection into a new archive</description>
+	<range></range>
+	<patterns>*</patterns>
+	<directories/>
+	<audio-files/>
+	<image-files/>
+	<other-files/>
+	<text-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>utilities-terminal</icon>
+	<name>Open Terminal Here</name>
+	<submenu></submenu>
+	<unique-id>1790317110539976-1</unique-id>
+	<command>exo-open --working-directory %f --launch TerminalEmulator</command>
+	<description>Example for a custom action</description>
+	<range></range>
+	<patterns>*</patterns>
+	<startup-notify/>
+	<directories/>
+</action>
+</actions>

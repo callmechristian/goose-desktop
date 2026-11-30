@@ -1,0 +1,18 @@
+[Unit]
+Description=GoOSe full Codex session runtime
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/goose-agent
+ExecStart=%h/goose-agent/.venv/bin/python3 -B %h/goose-agent/service.py
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+Environment=PYTHONUNBUFFERED=1
+TimeoutStopSec=45
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

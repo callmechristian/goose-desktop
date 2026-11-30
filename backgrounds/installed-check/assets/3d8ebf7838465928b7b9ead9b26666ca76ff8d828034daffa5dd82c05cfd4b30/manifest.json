@@ -1,0 +1,15 @@
+{
+  "pipeline": "background-v1",
+  "source_sha256": "3d8ebf7838465928b7b9ead9b26666ca76ff8d828034daffa5dd82c05cfd4b30",
+  "files": {
+    "poster.png": "2dfbeab0243a240d19d17ab16cb61993d591d9ab330fc5722d50c1746b0dbafc",
+    "animation.gif": "a6df3451ad378315f89c31ab8f4897e919e3bc65f3b585f0659f1109d0dd9466"
+  },
+  "result": {
+    "width": 64,
+    "height": 36,
+    "frames": 6,
+    "duration_ms": 720,
+    "animation": true
+  }
+}

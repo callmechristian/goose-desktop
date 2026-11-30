@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <!-- Warframe icon adapted from Arcticons, CC BY-SA 4.0.
+       Original: https://github.com/Arcticons-Team/Arcticons/blob/8866512cc4edbc2650a6478c6264d88db778fe8d/icons/black/warframe.svg
+       License: https://creativecommons.org/licenses/by-sa/4.0/
+       Changes: scaled from 48 to 24 units, recolored, stroke adjusted to 2 displayed units. -->
+  <path transform="scale(0.5)" stroke-width="4" d="M28.2685,15.3645c1.6664.4285,2.8366-2.3716,2.8366-2.3716,3.5807-2.4646,6.4638-.93,6.4638-.93-2.0461,5.7663-4.9293,8.882-4.9293,8.882-1.2556,6.2313-4.3712,11.3931-4.3712,11.3931.3255,1.6741,0,2.3716,0,2.3716-3.9062.372-8.4867-.9533-9.8585-2.3251s-5.7198-7.2544-5.7198-7.2544c0-1.7671-.93-3.8132-.93-6.2313s1.3951-3.0692,1.3951-3.0692c1.0696-3.3482,7.1036-2.0926,10.556-2.0926,2.1856,0,2.9296,1.2091,4.5572,1.6276Z" />
+  <path transform="scale(0.5)" stroke-width="4" d="M28.2685,32.3379c-.1187-.6083-.8042-1.2727-1.546-1.832" />
+  <path transform="scale(0.5)" stroke-width="4" d="M18.2565,13.5076c-.9603,3.8762,3.676,3.9448,4.3538,8.0246.4824,2.9033-.8331,5.0282,1.8842,7.4411,1.8532,1.6456,1.7462,5.7865,1.7462,5.7865" />
+  <path transform="scale(0.5)" stroke-width="4" d="M3.9,31.62c2.65-1.6,7.99-3.56,8.79-6.49" />
+  <path transform="scale(0.5)" stroke-width="4" d="M22.86,34.31c-1.16,2.32-.22,4.11,2.65,6.13,1.93,1.35,3.05,2.9,3.42,4.48" />
+  <circle transform="scale(0.5)" stroke-width="4" cx="24" cy="24" r="21.5" />
+</svg>

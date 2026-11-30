@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Terminal=false
+Type=Application
+Name=Gemini
+Keywords=ai;chat;assistant;google;chatbot;
+Exec=/usr/bin/chromium --profile-directory=Default --app-id=gdfaincndogidkdcdkhapmbffkckdkhn
+Icon=google-gemini
+StartupWMClass=crx_gdfaincndogidkdcdkhapmbffkckdkhn

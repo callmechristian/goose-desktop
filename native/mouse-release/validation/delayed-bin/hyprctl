@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+import os,sys,time
+if os.environ.get('MOUSE_RELEASE_PRIVATE_FIXTURE')!='1' or not os.environ.get('XDG_RUNTIME_DIR','').startswith(('/fixture/runtime-','/fixture/r-')):
+    raise SystemExit('Private fixture guard failed')
+if sys.argv[1]=='repl': time.sleep(.45)
+os.execv('/usr/bin/hyprctl',['hyprctl',*sys.argv[1:]])

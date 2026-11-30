@@ -1,0 +1,2 @@
+#!/usr/bin/bash
+exec /home/xhr1s/.local/share/goose-contacts/venv/bin/python /home/xhr1s/.local/lib/goose-contacts/backend.py "$@"

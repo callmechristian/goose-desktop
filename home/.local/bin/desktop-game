@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Per-game NVIDIA offload and GameMode. No persistent desktop settings.
+set -u
+
+usage() {
+    cat <<'EOF'
+Usage: desktop-game [--hud] [--] GAME [ARGUMENT ...]
+
+Run one game using the NVIDIA GPU and GameMode. Add --hud for MangoHud;
+Right Shift+F12 toggles the overlay with the supplied MangoHud config.
+
+Steam game Properties > General > Launch Options:
+  /home/xhr1s/.local/bin/desktop-game %command%
+  /home/xhr1s/.local/bin/desktop-game --hud %command%
+
+Apply this to individual games, not the Steam client itself.
+No frame-rate limit or global desktop setting is changed.
+EOF
+}
+
+if [[ ${1-} == --help || ${1-} == -h ]]; then
+    usage
+    exit 0
+fi
+
+show_hud=false
+if [[ ${1-} == --hud ]]; then
+    show_hud=true
+    shift
+fi
+if [[ ${1-} == -- ]]; then
+    shift
+elif [[ ${1-} == -* ]]; then
+    printf 'desktop-game: unknown option %s (use --help).\n' "$1" >&2
+    exit 2
+fi
+if (( $# == 0 )); then
+    printf 'desktop-game: give a game command (use --help).\n' >&2
+    exit 2
+fi
+
+dependencies=(prime-run gamemoderun)
+if "$show_hud"; then
+    dependencies+=(mangohud)
+fi
+launch=()
+for dependency in "${dependencies[@]}"; do
+    if ! executable=$(type -P "$dependency"); then
+        printf 'desktop-game: required command %s is missing.\n' "$dependency" >&2
+        exit 127
+    fi
+    launch+=("$executable")
+done
+
+exec "${launch[@]}" "$@"

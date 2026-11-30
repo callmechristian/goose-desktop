@@ -1,0 +1,192 @@
+{
+ "_comment": "hyprctl -j monitors/workspaces/clients on the live desktop, 2026-10-02 ~23:30 (titles, classes and pids removed). eDP-1 shows workspace 1, HDMI-A-1 workspace 2; every window floats.",
+ "monitors": [
+  {
+   "id": 0,
+   "name": "eDP-1",
+   "width": 1920,
+   "height": 1080,
+   "x": -6,
+   "y": 360,
+   "activeWorkspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "specialWorkspace": {
+    "id": 0,
+    "name": ""
+   },
+   "focused": true,
+   "dpmsStatus": true,
+   "disabled": false,
+   "reserved": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "scale": 1
+  },
+  {
+   "id": 1,
+   "name": "HDMI-A-1",
+   "width": 2560,
+   "height": 1440,
+   "x": -2566,
+   "y": 0,
+   "activeWorkspace": {
+    "id": 2,
+    "name": "2"
+   },
+   "specialWorkspace": {
+    "id": 0,
+    "name": ""
+   },
+   "focused": false,
+   "dpmsStatus": true,
+   "disabled": false,
+   "reserved": [
+    0,
+    0,
+    0,
+    62
+   ],
+   "scale": 1
+  }
+ ],
+ "workspaces": [
+  {
+   "id": 1,
+   "name": "1",
+   "monitor": "eDP-1",
+   "monitorID": 0,
+   "windows": 3,
+   "hasfullscreen": true
+  },
+  {
+   "id": 2,
+   "name": "2",
+   "monitor": "HDMI-A-1",
+   "monitorID": 1,
+   "windows": 2,
+   "hasfullscreen": false
+  }
+ ],
+ "clients": [
+  {
+   "address": "0x56149ce3d500",
+   "mapped": true,
+   "hidden": false,
+   "at": [
+    53,
+    399
+   ],
+   "size": [
+    409,
+    527
+   ],
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "floating": true,
+   "monitor": 0,
+   "fullscreen": 0,
+   "fullscreenClient": 0,
+   "pinned": false,
+   "grouped": []
+  },
+  {
+   "address": "0x56149cea83c0",
+   "mapped": true,
+   "hidden": false,
+   "at": [
+    -2172,
+    77
+   ],
+   "size": [
+    328,
+    300
+   ],
+   "workspace": {
+    "id": 2,
+    "name": "2"
+   },
+   "floating": true,
+   "monitor": 1,
+   "fullscreen": 0,
+   "fullscreenClient": 0,
+   "pinned": false,
+   "grouped": []
+  },
+  {
+   "address": "0x56149cea90f0",
+   "mapped": true,
+   "hidden": false,
+   "at": [
+    526,
+    485
+   ],
+   "size": [
+    330,
+    300
+   ],
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "floating": true,
+   "monitor": 0,
+   "fullscreen": 0,
+   "fullscreenClient": 0,
+   "pinned": false,
+   "grouped": []
+  },
+  {
+   "address": "0x56149be01c80",
+   "mapped": true,
+   "hidden": false,
+   "at": [
+    -1279,
+    14
+   ],
+   "size": [
+    1260,
+    668
+   ],
+   "workspace": {
+    "id": 2,
+    "name": "2"
+   },
+   "floating": true,
+   "monitor": 1,
+   "fullscreen": 0,
+   "fullscreenClient": 0,
+   "pinned": false,
+   "grouped": []
+  },
+  {
+   "address": "0x56149c78fd20",
+   "mapped": true,
+   "hidden": false,
+   "at": [
+    -6,
+    360
+   ],
+   "size": [
+    1920,
+    1080
+   ],
+   "workspace": {
+    "id": 1,
+    "name": "1"
+   },
+   "floating": true,
+   "monitor": 0,
+   "fullscreen": 2,
+   "fullscreenClient": 2,
+   "pinned": false,
+   "grouped": []
+  }
+ ]
+}

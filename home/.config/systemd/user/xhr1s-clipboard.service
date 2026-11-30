@@ -1,0 +1,19 @@
+[Unit]
+Description=Private local clipboard history
+After=graphical-session.target xhr1s-presentation.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/desktop-clipboard daemon
+ExecStopPost=%h/.local/bin/desktop-clipboard _stopped
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=graphical-session.target

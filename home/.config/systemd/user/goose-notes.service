@@ -1,0 +1,16 @@
+[Unit]
+Description=GoOSe Markdown sticky notes
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/xhr1s/.local/bin/desktop-notes restore
+ExecStop=/home/xhr1s/.local/bin/desktop-notes checkpoint
+Restart=on-failure
+RestartSec=3
+UMask=0077
+TimeoutStopSec=6
+
+[Install]
+WantedBy=graphical-session.target

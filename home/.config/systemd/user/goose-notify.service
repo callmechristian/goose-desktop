@@ -1,0 +1,22 @@
+[Unit]
+Description=GoOSe notifications (goose-notify)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+# goose-notify (goose-notify/notify.qml, a Quickshell instance) owns org.freedesktop.Notifications: the
+# notification cards, their history for the dock's center, and quick reply. At login Hyprland starts it
+# (hyprland.start); this unit runs it when D-Bus activates the name instead: a notification sent while it
+# is down (after a deploy's restart, say), see ~/.local/share/dbus-1/services/fr.emersion.mako.service,
+# which routes the name here and never to mako. --no-duplicate turns a second start away, so the instance
+# Hyprland started and this one never run side by side. A graphical session is needed (it draws): at an
+# early login the condition fails and the sender's call fails, which Messenger and the others treat as
+# "notifications are down" and retry.
+# Not enabled: there is no [Install]. Restart=no: a deploy kills the instance on purpose and starts the new
+# one through Hyprland; systemd must not start a second one beside it.
+[Service]
+Type=dbus
+BusName=org.freedesktop.Notifications
+ExecCondition=/bin/sh -c '[ -n "$WAYLAND_DISPLAY" ]'
+ExecStart=/usr/bin/quickshell --no-duplicate --path /home/xhr1s/.local/lib/goose-notify/notify.qml
+Restart=no
+Slice=app.slice

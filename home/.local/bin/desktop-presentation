@@ -1,0 +1,1346 @@
+#!/usr/bin/python3 -I
+"""Session-only presentation controls: presentation mode, presenting, and metadata-only screen-share detection.
+
+Presentation mode (`auto|on|off|toggle|menu`; Super+Shift+D toggles it) is the privacy switch: it hides notifications
+and private previews. In automatic mode it comes on by itself while a recording or a presentation holds its lease,
+or while a screen share is detected.
+
+Presenting (`present on|off|toggle|menu`; Super+Shift+P) is a session that a supervisor runs in the transient unit
+goose-present.service (`_present-worker`, in ~/.local/lib/goose-present/worker.py): it holds the 'present' lease,
+keeps the screen and the lid awake, plays "GoOSe slides" so the phone's next and previous buttons click through
+slides, and mirrors the laptop's panel to a projector. `remote next|prev|first|last|blank` clicks (exit 3 unless
+presenting), `mirror ...` and `zoom ...` adjust it, `pdf [PATH]` presents a PDF with pdfpc. When a presentation ends
+the mirror closes, the drawing overlay quits, the zoom goes back to 1 and presentation mode returns to automatic.
+"""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+RUNTIME = Path('/run/user') / str(os.getuid())
+ROOT = RUNTIME / 'desktop-presentation'
+MODE = 'xhr1s-presentation'
+CLIPBOARD = '/home/xhr1s/.local/bin/desktop-clipboard'
+DICTATION = '/home/xhr1s/.local/bin/desktop-dictation'
+# The share sheet's QR card (desktop-share hide closes it); optional until installed, like dictation.
+SHARE = '/home/xhr1s/.local/bin/desktop-share'
+# The drawing, spotlight and keystroke overlay (desktop-present-overlay quit when a presentation ends).
+OVERLAY = '/home/xhr1s/.local/bin/desktop-present-overlay'
+OVERLAY_STATUS = RUNTIME / 'desktop-present-overlay' / 'status.json'
+# The phone's status (desktop-phone): "Phone clicker ready" only while a paired phone is reachable.
+PHONE_STATUS = RUNTIME / 'desktop-phone' / 'status.json'
+# The menu opens on the resident palette (fuzzel's dmenu look-alike; fuzzel itself when it is not running).
+GOOSE_PICK = '/home/xhr1s/.local/bin/goose-pick'
+MENU_MODES = ('auto', 'on', 'off')
+
+HELPER = '/home/xhr1s/.local/bin/desktop-presentation'
+WORKER = Path('/home/xhr1s/.local/lib/goose-present/worker.py')
+UNIT = 'goose-present.service'
+# Presenting settings (not in the repo: the menu changes them). Unknown or broken values read as the defaults.
+SETTINGS = Path('/home/xhr1s/.config/xhr1s-desktop/present.json')
+DEFAULT_SETTINGS = {'version': 1, 'mirror_on_present': True, 'mirror_backend': 'auto'}
+# wl-mirror's capture: auto, or shared memory for a projector that stays black (the panel is drawn by the
+# Intel GPU while an HDMI port may be the NVIDIA one's).
+BACKENDS = ('auto', 'screencopy-shm')
+SYSTEMCTL = '/usr/bin/systemctl'
+SYSTEMD_RUN = '/usr/bin/systemd-run'
+HYPRCTL = '/usr/bin/hyprctl'
+BUSCTL = '/usr/bin/busctl'
+WL_PRESENT = '/usr/bin/wl-present'
+PDFPC = '/usr/bin/pdfpc'
+ZENITY = '/usr/bin/zenity'
+NOTIFY_SEND = '/usr/bin/notify-send'
+MIRROR_CLASS = 'at.yrlf.wl_mirror'
+PDFPC_BUS = 'io.github.pdfpc'
+OUTPUT_NAME = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+INTERNAL = re.compile(r'eDP-[0-9]+\Z')
+NOT_PRESENTING = 3
+# remote: (pdfpc's action, the key any other slides app gets). pdfpc takes its actions over D-Bus whatever has
+# the focus; anything else gets the key Hyprland sends to the focused window.
+REMOTE = {'next': ('next', 'Next'), 'prev': ('prev', 'Prior'), 'first': ('gotoFirst', 'Home'),
+          'last': ('gotoLast', 'End'), 'blank': ('blank', 'b')}
+ZOOM = {'in': 'goose_zoom.step(1.25)', 'out': 'goose_zoom.step(0.8)', 'toggle': 'goose_zoom.toggle(2)',
+        'reset': 'goose_zoom.reset()'}
+# The end of a presentation resets the zoom even without the module (a config from before it).
+RESET_ZOOM = 'if goose_zoom then goose_zoom.reset() else hl.config({cursor = {zoom_factor = 1}}) end'
+STOP_MIRROR = ('if goose_mirror then goose_mirror.stop() else '
+               'hl.dispatch(hl.dsp.window.close({window = "class:^at[.]yrlf[.]wl_mirror$"})) end')
+# The key goes to the focused window; a click on the projector can leave the mirror itself focused, so then
+# it goes to the window focused before it instead.
+SEND_KEY = '''(function()
+    local active = hl.get_active_window()
+    local target = nil
+    if active and active.class == "at.yrlf.wl_mirror" then
+        local best = nil
+        for _, w in ipairs(hl.get_windows()) do
+            if w.class ~= "at.yrlf.wl_mirror" and w.mapped and not w.hidden and w.focus_history_id >= 0
+                and (best == nil or w.focus_history_id < best.focus_history_id) then best = w end
+        end
+        if best then target = "address:" .. best.address end
+    end
+    local result = hl.dispatch(hl.dsp.send_shortcut({mods = "", key = "%s", window = target}))
+    return type(result) == "table" and result.ok == false and "REFUSED" or "SENT"
+end)()'''
+MIRROR_VERBS = ('on', 'off', 'toggle', 'freeze', 'fit', 'cover', 'region', 'full')
+IDLE_PRESENT = {'active': False, 'since': None, 'mirror': None, 'clicker': False, 'pdf': False, 'frozen': False}
+# Why a mirror does not start, in the same words from the command line and from the presentation's supervisor, keyed
+# by presenter-mirror.lua's answer (None: the module is not loaded, or Hyprland refused the call).
+MIRROR_PROBLEMS = {
+    None: 'Mirroring is not ready: reload the desktop settings (Super+Shift+R) and try again.',
+    'NO_SOURCE': 'There is no laptop screen to mirror.',
+    'NO_TARGET': 'Connect a projector or another screen first.',
+    'BAD_BACKEND': 'The mirror capture setting is not valid.',
+}
+# A pdfpc that ends with an error status this soon did not show its PDF (a file poppler can't read, a screen it can't
+# find); the supervisor reports it.
+PDF_FAILS_WITHIN = 30.0
+PDF_FAILED = 'pdfpc could not show that PDF.'
+# `pdfpc -M`, one monitor a line: ' %d: %c %s \t[%dx%d+%d+%d@%dHz \tscale=%d%%]' (pdfpc 4.7's format; %c is '*' on the
+# primary monitor, %s the model pdfpc's --presenter-screen and --presentation-screen are compared with).
+PDFPC_ROW = re.compile(r' ?(\d{1,2}): ([* ]) (.*?) \t\[(\d{1,5})x(\d{1,5})\+(-?\d{1,6})\+(-?\d{1,6})@')
+
+
+class PresentationError(ValueError):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Private state files
+# ---------------------------------------------------------------------------------------------------------------
+
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=False, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PresentationError('Presentation state directory is not private.')
+
+
+def initialize():
+    for name in ('desktop-presentation', 'desktop-capture', 'desktop-clipboard'):
+        private_dir(RUNTIME / name)
+
+
+def read_json(path, fallback):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return fallback
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 32768:
+            raise PresentationError('Invalid presentation state file.')
+        value = json.load(source)
+    if not isinstance(value, dict):
+        raise PresentationError('Invalid presentation state.')
+    return value
+
+
+def atomic_json(path, value):
+    data = json.dumps(value, sort_keys=True) + '\n'
+    if path.exists() and not path.is_symlink() and path.read_text() == data:
+        return
+    fd, temporary = tempfile.mkstemp(prefix='.state-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked():
+    initialize()
+    fd = os.open(ROOT/'state.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise PresentationError('Invalid presentation state lock.')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def process_start(pid):
+    if type(pid) is not int or pid < 1:
+        return None
+    try:
+        path = Path('/proc') / str(pid)
+        if path.stat().st_uid != os.getuid():
+            return None
+        return (path/'stat').read_text().rsplit(') ', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Leases: who holds presentation mode on
+# ---------------------------------------------------------------------------------------------------------------
+
+def lease_valid(lease):
+    """A lease ({pid, start}) still names its process: the pid lives and started when the lease was taken."""
+    return bool(isinstance(lease, dict) and isinstance(lease.get('start'), str) and lease['start']
+                and lease['start'] == process_start(lease.get('pid')))
+
+
+def holders(control):
+    """The lease holders as a map, {'recording': lease, 'present': lease}. The recording lease keeps its old
+    top-level slot, so code from before the map (a watcher not restarted yet) still sees a recording."""
+    found = {}
+    if isinstance(control.get('recording'), dict):
+        found['recording'] = control['recording']
+    extra = control.get('holders')
+    if isinstance(extra, dict) and isinstance(extra.get('present'), dict):
+        found['present'] = extra['present']
+    return found
+
+
+def valid_output(name):
+    return isinstance(name, str) and OUTPUT_NAME.match(name) is not None
+
+
+def present_state(lease):
+    """The presentation as status.json shows it: the supervisor's lease (the worker's pid) and what it
+    published into it. A lease whose process is gone is no presentation."""
+    if not lease_valid(lease):
+        return dict(IDLE_PRESENT)
+    mirror = lease.get('mirror')
+    if not (isinstance(mirror, dict) and valid_output(mirror.get('from')) and valid_output(mirror.get('to'))):
+        mirror = None
+    since = lease.get('since')
+    return {'active': True,
+            'since': int(since) if type(since) in (int, float) and math.isfinite(since) and since > 0 else None,
+            'mirror': {'from': mirror['from'], 'to': mirror['to']} if mirror else None,
+            'clicker': lease.get('clicker') is True,
+            'pdf': lease.get('pdf') is True,
+            'frozen': mirror is not None and lease.get('frozen') is True}
+
+
+def desired(control):
+    mode = control.get('mode', 'auto')
+    if mode not in ('auto', 'on', 'off'):
+        raise PresentationError('Invalid presentation mode.')
+    leases = holders(control)
+    recording = lease_valid(leases.get('recording'))
+    present = present_state(leases.get('present'))
+    presenting = present['active']
+    sharing = max(0, min(100, int(control.get('sharing_count', 0))))
+    active = mode == 'on' or mode == 'auto' and (recording or presenting or sharing > 0)
+    reason = ('Manually disabled' if mode == 'off' else 'Presenting' if presenting else 'Manual' if mode == 'on' else
+              'Recording and screen sharing' if recording and sharing else
+              'Recording' if recording else 'Screen sharing' if sharing else 'Ready for recording / sharing')
+    return {'active': bool(active), 'mode': mode, 'reason': reason,
+            'sharing_count': sharing, 'recording': recording,
+            'detection_available': bool(control.get('detection_available', False)),
+            'present': present}
+
+
+NOTIFICATIONS = '/home/xhr1s/.local/bin/desktop-notifications'
+
+
+def notifications(*argv):
+    """Run desktop-notifications (the bridge to goose-notify, which owns the notifications): `dismiss --all`,
+    `mode add|remove NAME`, `restore`. True when it succeeded; False when goose-notify could not be reached."""
+    try:
+        result = subprocess.run([NOTIFICATIONS, *argv], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def reconcile(change=None, force=False):
+    with locked():
+        control = read_json(ROOT/'control.json', {'mode':'auto', 'sharing_count':0, 'detection_available':False})
+        if change:
+            change(control)
+        state = desired(control)
+        if not state['recording']:
+            control.pop('recording', None)
+        # A present lease whose worker is gone stays until the unit's cleanup has closed what it opened.
+        old = read_json(ROOT/'status.json', {})
+        state['notifications_suppressed'] = bool(old.get('notifications_suppressed', False)) if state['active'] else False
+        state['notification_error'] = bool(old.get('notification_error', False))
+        state['preview_error'] = bool(old.get('preview_error', False)) if state['active'] else False
+        # Publish privacy state before any preview can be shown or recorder begins.
+        atomic_json(ROOT/'control.json', control)
+        atomic_json(ROOT/'status.json', state)
+        transition = old.get('active') != state['active']
+        if force or transition or old.get('notification_error'):
+            # Archive suppressed popups before removing our mode: no replay on exit.
+            archived = not old.get('active') or state['active'] or notifications('dismiss', '--all')
+            success = archived and notifications('mode', 'add' if state['active'] else 'remove', MODE)
+            state['notifications_suppressed'] = success and state['active']
+            state['notification_error'] = not success
+            if state['active'] and success:
+                # Preserve current popups in the history before they can reappear.
+                notifications('dismiss', '--all')
+            atomic_json(ROOT/'status.json', state)
+        else:
+            state['notification_error'] = bool(old.get('notification_error', False))
+            atomic_json(ROOT/'status.json', state)
+        # Each helper owns/validates its preview processes; no global UI kills.
+        # Keep the lock through verification so an older result cannot overwrite
+        # a concurrent on/off state change. Required and installed optional
+        # helpers must complete successfully before recording is permitted.
+        if state['active'] and (force or transition or old.get('preview_error')):
+            helpers = [CLIPBOARD]
+            # Dictation and the share card are optional until installed. Once present, a failed hide
+            # must block recording just like a clipboard preview failure.
+            for optional in (DICTATION, SHARE):
+                if os.path.lexists(optional):
+                    helpers.append(optional)
+            state['preview_error'] = False
+            for helper in helpers:
+                try:
+                    result = subprocess.run([helper, 'hide'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, timeout=2, check=False)
+                    state['preview_error'] |= result.returncode != 0
+                except (OSError, subprocess.TimeoutExpired):
+                    state['preview_error'] = True
+            atomic_json(ROOT/'status.json', state)
+    return state
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Screen-share detection (the watcher, xhr1s-presentation.service)
+# ---------------------------------------------------------------------------------------------------------------
+
+class ShareTracker:
+    """Only node metadata; no stream buffers, window titles, audio or frames."""
+    def __init__(self):
+        self.nodes = {}
+
+    def update(self, rows):
+        if not isinstance(rows, list) or len(rows) > 10000:
+            raise PresentationError('Invalid PipeWire metadata update.')
+        for item in rows:
+            if not isinstance(item, dict) or type(item.get('id')) is not int:
+                continue
+            ident = item['id']
+            if item.get('info', 'absent') is None:
+                self.nodes.pop(ident, None)
+                continue
+            if item.get('type') != 'PipeWire:Interface:Node' and ident not in self.nodes:
+                continue
+            info = item.get('info') or {}
+            props = info.get('props') or {}
+            previous = self.nodes.get(ident, {})
+            for key in ('media.class', 'media.name', 'node.name'):
+                if key in props and isinstance(props[key], str):
+                    previous[key] = props[key][:256]
+            if previous.get('media.class') == 'Video/Source':
+                self.nodes[ident] = previous
+            else:
+                self.nodes.pop(ident, None)
+        if len(self.nodes) > 1000:
+            raise PresentationError('Too many video metadata nodes.')
+        return sum(p.get('media.class') == 'Video/Source' and
+                   any(p.get(k, '').startswith('xdph-streaming-') for k in ('media.name', 'node.name'))
+                   for p in self.nodes.values())
+
+
+def watch():
+    initialize()
+    stopping = False
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    # Renew our notification mode when the notification service changes hands (goose-notify restarts, and starts with
+    # the modes it saved; its pid file already names the new instance when the name moves); no periodic polling.
+    from gi.repository import Gio, GLib
+    force = True
+    def notification_owner(*_):
+        nonlocal force
+        force = True
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    subscription = bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
+        'NameOwnerChanged', '/org/freedesktop/DBus', 'org.freedesktop.Notifications',
+        Gio.DBusSignalFlags.NONE, notification_owner)
+    context = GLib.MainContext.default()
+    decoder = json.JSONDecoder()
+    monitor = None
+    selector = selectors.DefaultSelector()
+    next_retry = 0
+    buffer = ''
+    tracker = ShareTracker()
+    try:
+        while not stopping:
+            while context.pending():
+                context.iteration(False)
+            if monitor is None and time.monotonic() >= next_retry:
+                try:
+                    monitor = subprocess.Popen(['/usr/bin/pw-dump', '--monitor', '--no-colors', '--indent=0'],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    os.set_blocking(monitor.stdout.fileno(), False)
+                    selector.register(monitor.stdout, selectors.EVENT_READ)
+                    tracker = ShareTracker()
+                    buffer = ''
+                except OSError:
+                    monitor = None
+                    next_retry = time.monotonic()+10
+            for key, _ in selector.select(timeout=1):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    monitor.wait(timeout=2)
+                    monitor.stdout.close()
+                    monitor = None
+                    next_retry = time.monotonic()+3
+                    reconcile(lambda c:c.update(detection_available=False))
+                    continue
+                buffer += chunk.decode('utf-8', errors='replace')
+                if len(buffer) > 4*1024*1024:
+                    raise PresentationError('PipeWire metadata frame exceeded its bound.')
+                while buffer.strip():
+                    buffer = buffer.lstrip()
+                    try:
+                        rows, consumed = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        break
+                    buffer = buffer[consumed:]
+                    count = tracker.update(rows)
+                    reconcile(lambda c:c.update(sharing_count=count, detection_available=True))
+            reconcile(force=force)
+            force = False
+    finally:
+        bus.signal_unsubscribe(subscription)
+        selector.close()
+        if monitor:
+            monitor.terminate()
+            try:
+                monitor.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                monitor.kill(); monitor.wait()
+            monitor.stdout.close()
+        # Detector shutdown is not the end of a recording or manual presentation.
+        # Retain last-known shares until a restarted monitor proves they ended.
+        # Reconcile also keeps suppression active if the detector crashes/restarts.
+        reconcile(lambda c:c.update(detection_available=False), force=True)
+
+
+def describe(state):
+    return ('Presentation on' if state['active'] else 'Presentation off')+' · '+state['reason']
+
+
+def menu():
+    state = reconcile()
+    labels = ['Automatic — recording and detected screen sharing', 'Presentation on',
+              'Presentation off — override automatic mode', 'Show last saved notification']
+    # Automatic is zap (refresh-cw means Restart or Try again everywhere else); off is a stop.
+    icons = ['zap', 'presentation', 'circle-stop', 'bell']
+    rows = [label + '\0icon\x1f' + icon for label, icon in zip(labels, icons)]
+    argv = [GOOSE_PICK,'--dmenu','--index','--only-match','--log-level=none','--log-no-syslog','--width=66','--lines=4',
+        '--prompt=Presentation: ','--mesg='+describe(state),'--goose-icon=presentation','--goose-meta= — ']
+    # The mode in force is the chooser's current value: checked, and where the cursor starts.
+    if state['mode'] in MENU_MODES:
+        argv.append('--goose-selected=%d' % MENU_MODES.index(state['mode']))
+    result = subprocess.run(argv, input='\n'.join(rows)+'\n', text=True, capture_output=True)
+    if result.returncode:
+        return
+    choice = result.stdout.strip()
+    if choice in ('0','1','2'):
+        selected = MENU_MODES[int(choice)]
+        reconcile(lambda c:c.update(mode=selected))
+    elif choice == '3':
+        # A recording/share may have started while the menu was open.
+        if reconcile()['active']:
+            raise PresentationError('Turn presentation mode off before opening notification history.')
+        notifications('restore')
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Presenting settings
+# ---------------------------------------------------------------------------------------------------------------
+
+def load_settings():
+    """~/.config/xhr1s-desktop/present.json, checked; anything missing or wrong reads as the default."""
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        fd = os.open(SETTINGS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return settings
+    try:
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+                return settings
+            value = json.load(source)
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(value, dict) or value.get('version') != 1:
+        return settings
+    if isinstance(value.get('mirror_on_present'), bool):
+        settings['mirror_on_present'] = value['mirror_on_present']
+    if value.get('mirror_backend') in BACKENDS:
+        settings['mirror_backend'] = value['mirror_backend']
+    return settings
+
+
+def save_settings(settings):
+    clean = dict(DEFAULT_SETTINGS)
+    clean.update({key: settings[key] for key in ('mirror_on_present', 'mirror_backend') if key in settings})
+    if not isinstance(clean['mirror_on_present'], bool) or clean['mirror_backend'] not in BACKENDS:
+        raise PresentationError('Invalid presenting settings.')
+    SETTINGS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_json(SETTINGS, clean)
+    return clean
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The desktop: Hyprland, its outputs, slides and zoom
+# ---------------------------------------------------------------------------------------------------------------
+
+def session_env():
+    """The session's environment for the tools started here (hyprctl, busctl, wl-present, pdfpc, zenity) and
+    nothing else: a run command from the phone and the transient unit bring their own."""
+    keep = {'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'WAYLAND_DISPLAY', 'DISPLAY', 'XDG_RUNTIME_DIR',
+            'DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE'}
+    env = {key: value for key, value in os.environ.items() if key in keep}
+    env['PATH'] = '/usr/bin:/bin'
+    env.setdefault('HOME', '/home/xhr1s')
+    env.setdefault('XDG_RUNTIME_DIR', str(RUNTIME))
+    env.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + str(RUNTIME / 'bus'))
+    if not env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        signature = hyprland_instance(Path(env['XDG_RUNTIME_DIR']))
+        if signature:
+            env['HYPRLAND_INSTANCE_SIGNATURE'] = signature
+    return env
+
+
+def hyprland_instance(runtime):
+    """The running Hyprland's instance signature when the environment lacks it: the newest instance folder
+    with a command socket."""
+    try:
+        folders = [(path.stat().st_mtime, path.name) for path in (runtime / 'hypr').iterdir()
+                   if re.fullmatch(r'[A-Za-z0-9_]{1,128}', path.name) and (path / '.socket.sock').exists()]
+    except OSError:
+        return None
+    return max(folders)[1] if folders else None
+
+
+def run(argv, *, timeout=10, env=None, **kwargs):
+    """A tool's result, its output as text; a missing tool or no answer is a PresentationError."""
+    try:
+        return subprocess.run(argv, stdin=kwargs.pop('stdin', None if 'input' in kwargs else subprocess.DEVNULL),
+                              capture_output=True, text=True, timeout=timeout, check=False,
+                              env=session_env() if env is None else env, **kwargs)
+    except FileNotFoundError as error:
+        raise PresentationError(Path(argv[0]).name + ' is not installed.') from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PresentationError('The desktop did not answer in time.') from error
+
+
+def hyprctl(*argv, timeout=5):
+    result = run([HYPRCTL, *argv], timeout=timeout)
+    if len(result.stdout) > 1 << 20:
+        raise PresentationError('The desktop answered with too much data.')
+    return result
+
+
+def hypr_json(what):
+    result = hyprctl('-j', what)
+    if result.returncode:
+        raise PresentationError('The desktop is not answering.')
+    try:
+        value = json.loads(result.stdout)
+    except ValueError as error:
+        raise PresentationError('The desktop answered in an unexpected way.') from error
+    if not isinstance(value, list):
+        raise PresentationError('The desktop answered in an unexpected way.')
+    return value
+
+
+def lua_eval(code):
+    """Run Lua in Hyprland (`hyprctl eval`): True when it ran."""
+    result = hyprctl('eval', code)
+    return result.returncode == 0 and result.stdout.strip() == 'ok'
+
+
+def lua_value(code):
+    """What a Lua expression returns (`hyprctl repl`), or None when it raised (hyprctl answers "error: ..."
+    with exit status 7)."""
+    result = hyprctl('repl', code)
+    answer = result.stdout.strip()
+    return None if result.returncode or answer.startswith('error:') else answer
+
+
+def lua_string(text):
+    """A Lua string literal for an output name or a capture backend (checked: nothing to escape)."""
+    if not valid_output(text):
+        raise PresentationError('Invalid name for the desktop.')
+    return '"' + text + '"'
+
+
+def usable_outputs(monitors):
+    """Enabled outputs that are no (native) mirror, in Hyprland's order."""
+    return [monitor for monitor in monitors
+            if isinstance(monitor, dict) and valid_output(monitor.get('name')) and not monitor.get('disabled')
+            and monitor.get('mirrorOf') in (None, '', 'none')]
+
+
+def mirror_outputs(monitors):
+    """(source, targets): the internal panel (eDP-1, or eDP-2 when the MUX uses the NVIDIA GPU) and the outputs
+    it can be mirrored to (every other enabled one that is not internal), or (None, [])."""
+    usable = usable_outputs(monitors)
+    source = next((monitor['name'] for monitor in usable if INTERNAL.match(monitor['name'])), None)
+    if source is None:
+        return None, []
+    return source, [monitor['name'] for monitor in usable
+                    if monitor['name'] != source and not INTERNAL.match(monitor['name'])]
+
+
+def mirror_problem(answer):
+    return MIRROR_PROBLEMS.get(answer, 'The mirror did not start.')
+
+
+def mirror_route(monitors, target=None, preferred=None):
+    """(source, screen) for a mirror: the internal panel, and `target` (the --to screen), else `preferred` while it is
+    connected, else the first external screen. A PresentationError says why there is none."""
+    source, targets = mirror_outputs(monitors)
+    if source is None:
+        raise PresentationError(mirror_problem('NO_SOURCE'))
+    chosen = target or (preferred if preferred in targets else None) or (targets[0] if targets else None)
+    if chosen not in targets:
+        raise PresentationError(mirror_problem('NO_TARGET'))
+    return source, chosen
+
+
+def monitors_or_none():
+    try:
+        return hypr_json('monitors')
+    except PresentationError:
+        return []
+
+
+def deliver(action):
+    """Click the slides: pdfpc over D-Bus when it runs (whatever has the focus), otherwise the key for it to the
+    focused window. True once delivered."""
+    pdfpc_action, key = REMOTE[action]
+    # --auto-start=no: a call never starts anything (pdfpc has no activation file, and must not get one).
+    result = run([BUSCTL, '--user', 'call', '--auto-start=no', '--timeout=2', PDFPC_BUS, '/io/github/pdfpc',
+                  'io.github.pdfpc', 'TriggerAction', 's', pdfpc_action], timeout=4)
+    if result.returncode == 0:
+        return True
+    return lua_value(SEND_KEY % key) == 'SENT'
+
+
+def presenting_now():
+    """Whether a presentation runs, read without the lock (a phone tap must be quick): the present lease
+    names a live worker."""
+    try:
+        control = read_json(ROOT / 'control.json', {})
+    except (PresentationError, OSError, ValueError):
+        return False
+    return lease_valid(holders(control).get('present'))
+
+
+def remote(action):
+    if action not in REMOTE:
+        raise PresentationError('Unknown remote action.')
+    if not presenting_now():
+        return NOT_PRESENTING
+    if not deliver(action):
+        raise PresentationError('The slides did not take the click.')
+    return 0
+
+
+def zoom(action):
+    if action not in ZOOM:
+        raise PresentationError('Unknown zoom action.')
+    if not lua_eval(ZOOM[action]):
+        raise PresentationError('Zoom is not ready: reload the desktop settings (Super+Shift+R) and try again.')
+
+
+def zoom_factor():
+    """The pointer zoom in force, 1 when it can't be read."""
+    try:
+        result = hyprctl('-j', 'getoption', 'cursor:zoom_factor')
+        value = json.loads(result.stdout).get('float') if result.returncode == 0 else None
+    except (PresentationError, ValueError, AttributeError):
+        return 1.0
+    return float(value) if type(value) in (int, float) and value >= 1 else 1.0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The presentation session (goose-present.service)
+# ---------------------------------------------------------------------------------------------------------------
+
+def unit_state():
+    try:
+        result = run([SYSTEMCTL, '--user', 'show', UNIT, '--property=ActiveState'], timeout=8)
+    except PresentationError:
+        return 'unknown'
+    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    return fields.get('ActiveState', 'unknown') if result.returncode == 0 else 'unknown'
+
+
+def ask_worker(request, timeout=15):
+    """One request to the running presentation's supervisor (its private socket); its answer. A presentation that
+    is still starting (its unit activating, its socket not there yet) is waited for first."""
+    path = ROOT / 'present.sock'
+    if not path.exists():
+        settled_unit_state()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect(str(path))
+            connection.sendall(json.dumps(request).encode() + b'\n')
+            data = b''
+            while not data.endswith(b'\n') and len(data) < 65536:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except (FileNotFoundError, ConnectionRefusedError) as error:
+        raise PresentationError('No presentation is running.') from error
+    except OSError as error:
+        raise PresentationError('The presentation did not answer.') from error
+    try:
+        reply = json.loads(data)
+    except ValueError as error:
+        raise PresentationError('The presentation did not answer.') from error
+    if not isinstance(reply, dict) or reply.get('ok') is not True:
+        message = reply.get('error') if isinstance(reply, dict) else None
+        raise PresentationError(message if isinstance(message, str) and message else 'The presentation refused that.')
+    return reply
+
+
+def settled_unit_state(seconds=20.0):
+    """The presentation unit's state once it is not on its way up or down (a presentation that is still starting
+    or stopping, from an earlier click), or as it is after `seconds`."""
+    deadline = time.monotonic() + seconds
+    state, pause = unit_state(), 0.15
+    while state in ('activating', 'deactivating') and time.monotonic() < deadline:
+        time.sleep(pause)
+        pause = min(pause * 1.6, 1.0)
+        state = unit_state()
+    return state
+
+
+def present_on(mirror=None, target=None, origin='manual', for_mirror=False):
+    """Start presenting (nothing new when a presentation runs; a mirror asked for then still starts). A mirror asked
+    for (mirror=True) that does not start is an error with its reason, and a presentation started only for that
+    mirror (for_mirror) ends again."""
+    if target is not None and not valid_output(target):
+        raise PresentationError('Unknown screen.')
+    unit = settled_unit_state()
+    state = reconcile()
+    if state['present']['active'] or unit in ('active', 'activating', 'reloading'):
+        if mirror is True:
+            ask_worker({'op': 'mirror', 'arg': 'on', 'to': target})
+            state = reconcile()
+        return state
+    argv = [SYSTEMD_RUN, '--user', '--quiet', '--collect', '--service-type=notify', '--unit=' + UNIT,
+            '--description=GoOSe presenting', '--property=PartOf=graphical-session.target',
+            '--property=After=graphical-session.target', '--property=TimeoutStartSec=20s',
+            '--property=TimeoutStopSec=30s', '--property=UMask=0077', '--property=StandardInput=null',
+            '--property=NotifyAccess=main', '--property=ExecStopPost=' + HELPER + ' _present-cleanup',
+            '--', HELPER, '_present-worker', '--origin=' + origin]
+    if mirror is True:
+        argv.append('--mirror')
+    elif mirror is False:
+        argv.append('--no-mirror')
+    if target:
+        argv.append('--to=' + target)
+    result = run(argv, timeout=40)
+    if result.returncode:
+        raise PresentationError('Presenting could not start.')
+    state = reconcile()
+    if mirror is True and state['present']['active'] and not state['present']['mirror']:
+        # The supervisor's first try (before it signalled ready) only logs why it failed: ask again, so that the
+        # reason reaches the user.
+        try:
+            ask_worker({'op': 'mirror', 'arg': 'on', 'to': target})
+        except PresentationError:
+            if for_mirror:
+                present_off()
+            raise
+        state = reconcile()
+    return state
+
+
+def present_off():
+    """End the presentation: its unit stops, and its cleanup (ExecStopPost) closes what it opened. A worker
+    that is gone without its unit is cleaned up here."""
+    if unit_state() not in ('inactive', 'failed'):
+        # (An unknown state, systemctl not answering, gets its stop too.)
+        result = run([SYSTEMCTL, '--user', 'stop', UNIT], timeout=40)
+        if result.returncode and presenting_now():
+            raise PresentationError('The presentation did not stop.')
+    cleanup()
+    return reconcile()
+
+
+def present_toggle():
+    return present_off() if reconcile()['present']['active'] else present_on()
+
+
+def overlay(*argv):
+    """The drawing overlay's own command (installed with it), as a direct child: nothing private in argv."""
+    if not os.path.exists(OVERLAY):
+        raise PresentationError('Drawing on screen is not installed.')
+    result = run([OVERLAY, *argv], timeout=10)
+    if result.returncode:
+        raise PresentationError('Drawing on screen did not answer.')
+
+
+def cleanup():
+    """The end of a presentation whose worker is gone (the unit's ExecStopPost): the mirror closes, the overlay
+    quits, the zoom goes back to 1, and only then the lease goes and presentation mode returns to automatic, so
+    nothing private reaches the projector on the way out. Nothing happens while the worker still runs (a new
+    presentation) or when no presentation left a lease."""
+    with locked():
+        control = read_json(ROOT/'control.json', {})
+    lease = holders(control).get('present')
+    if lease is None or lease_valid(lease):
+        return False
+    closed = lease.get('mirrored') is not True or end_mirror()
+    for step in (lambda: overlay('quit') if os.path.exists(OVERLAY) else None, lambda: lua_eval(RESET_ZOOM)):
+        try:
+            step()
+        except PresentationError:
+            pass                      # the desktop may be going away (logout): the lease must still go
+
+    def release(control):
+        extra = control.get('holders')
+        if isinstance(extra, dict) and extra.get('present') == lease:
+            extra.pop('present', None)
+            if not extra:
+                control.pop('holders', None)
+            # A manual "on" from before the presentation comes back; otherwise automatic, never "off". A mirror
+            # that could not be closed keeps presentation mode on.
+            if closed:
+                control['mode'] = 'on' if lease.get('mode_before') == 'on' else 'auto'
+    reconcile(release)
+    if lease.get('pdf_failed') is True:
+        # Only now: presentation mode clears the notifications on screen as it ends.
+        notify(PDF_FAILED)
+    return True
+
+
+def mirror_processes(proc=Path('/proc')):
+    """This user's wl-mirror processes (the mirror's own program), by pid."""
+    found = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            argv = (entry / 'cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0]) == b'wl-mirror':
+            found.append(int(entry.name))
+    return found
+
+
+def end_mirror():
+    """Close the mirror: Hyprland closes its window; when it can't (not answering, a config without the module),
+    the wl-mirror processes are ended by pid. True once no mirror is left."""
+    try:
+        lua_eval(STOP_MIRROR)
+    except PresentationError:
+        pass
+    for _ in range(10):
+        left = mirror_processes()
+        if not left:
+            return True
+        time.sleep(0.1)
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(20):
+        if not mirror_processes():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+class Core:
+    """This module as the supervisor sees it: every name looked up when it is used."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def load_worker():
+    """The supervisor's code (~/.local/lib/goose-present/worker.py), loaded only by the worker itself."""
+    info = WORKER.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise PresentationError('The presentation supervisor is not a trusted file.')
+    loader = importlib.machinery.SourceFileLoader('goose_present_worker', str(WORKER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Mirror and PDF
+# ---------------------------------------------------------------------------------------------------------------
+
+def mirror(action, target=None):
+    if action not in MIRROR_VERBS:
+        raise PresentationError('Unknown mirror action.')
+    if target is not None and not valid_output(target):
+        raise PresentationError('Unknown screen.')
+    state = reconcile()
+    present = state['present']
+    if action == 'toggle':
+        action = 'off' if present['mirror'] else 'on'
+    if action == 'on':
+        # Showing the screen to a room is presenting: privacy comes on with it.
+        if present['active']:
+            ask_worker({'op': 'mirror', 'arg': 'on', 'to': target})
+        else:
+            # With nothing to mirror to, nothing starts: presentation mode would hide notifications for nothing.
+            mirror_route(hypr_json('monitors'), target)
+            present_on(mirror=True, target=target, for_mirror=True)
+    elif action == 'off':
+        if present['active']:
+            ask_worker({'op': 'mirror', 'arg': 'off'})
+        else:
+            lua_eval(STOP_MIRROR)            # a mirror left from before: close it
+    elif action == 'freeze':
+        if not present['mirror']:
+            raise PresentationError('Nothing is mirrored.')
+        ask_worker({'op': 'mirror', 'arg': 'freeze'})
+    else:
+        if not present['mirror']:
+            raise PresentationError('Nothing is mirrored.')
+        argv = {'fit': [WL_PRESENT, 'set-scaling', 'fit'], 'cover': [WL_PRESENT, 'set-scaling', 'cover'],
+                'region': [WL_PRESENT, 'set-region'], 'full': [WL_PRESENT, 'unset-region']}[action]
+        # set-region asks for the region with slurp: the user may take a while.
+        result = run(argv, timeout=120 if action == 'region' else 10)
+        if result.returncode and action != 'region':
+            raise PresentationError('The mirror did not take the change.')
+    return reconcile()
+
+
+def parse_pdfpc_monitors(text):
+    """`pdfpc -M`: [{index, primary, model, width, height, x, y}], e.g. ' 1:   DELL S2817Q \t[2560x1440+-2566+0@60Hz
+    \tscale=100%]', the model exactly as pdfpc compares it (without the primary monitor's '*')."""
+    rows = []
+    for line in text.splitlines():
+        match = PDFPC_ROW.match(line)
+        if match:
+            rows.append({'index': int(match[1]), 'primary': match[2] == '*', 'model': match[3],
+                         'width': int(match[4]), 'height': int(match[5]), 'x': int(match[6]), 'y': int(match[7])})
+    return rows
+
+
+def valid_model(name):
+    """A monitor model pdfpc can be pointed at (--presenter-screen=MODEL): printable, at most 64 characters."""
+    return isinstance(name, str) and 0 < len(name) <= 64 and name.isprintable() and name != '(null)'
+
+
+def pdfpc_screens(monitors, rows):
+    """Where pdfpc puts its windows. pdfpc finds a monitor by its model (as `pdfpc -M` lists it), never by number:
+    {'presenter': MODEL, 'presentation': MODEL} puts the presenter console on the internal panel and the slides on the
+    first external screen; {'single': True} is one screen (pdfpc -S: the presenter console, full screen); {} leaves
+    it to pdfpc (presenter on its primary monitor, slides on the other) when the screens can't be told apart or the
+    desktop does not say."""
+    usable = usable_outputs(monitors)
+    if len(usable) == 1:
+        return {'single': True}
+    source, targets = mirror_outputs(monitors)
+    if source is None or not targets:
+        return {}
+    by_name = {monitor['name']: monitor for monitor in usable}
+
+    def row_for(name):
+        # Hyprland's model is the one its outputs announce, which pdfpc lists; the position is the fallback (pdfpc
+        # lists it in device pixels, which match only at scale 1).
+        monitor = by_name[name]
+        model = monitor.get('model')
+        named = [row for row in rows if isinstance(model, str) and model and row['model'] == model]
+        if len(named) == 1:
+            return named[0]
+        at = [row for row in rows if (row['x'], row['y']) == (monitor.get('x'), monitor.get('y'))]
+        return at[0] if len(at) == 1 else None
+
+    presenter, presentation = row_for(source), row_for(targets[0])
+    if presenter is None or presentation is None or presenter is presentation:
+        return {}
+    models = [row['model'] for row in rows]
+    # Two screens of one model can't be told apart by pdfpc (the first match wins), so they are left to it.
+    if not all(valid_model(row['model']) and models.count(row['model']) == 1 for row in (presenter, presentation)):
+        return {}
+    return {'presenter': presenter['model'], 'presentation': presentation['model']}
+
+
+def choose_pdf():
+    """A PDF from zenity's file chooser, or None (cancelled)."""
+    result = run([ZENITY, '--file-selection', '--title=Present a PDF', '--file-filter=PDF files | *.pdf *.PDF'],
+                 timeout=3600)
+    path = result.stdout.strip()
+    return path if result.returncode == 0 and path else None
+
+
+def checked_pdf(path):
+    """The absolute path of a readable PDF (a regular file whose first KiB has the %PDF- header)."""
+    path = os.path.abspath(path)
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):     # never open a FIFO or a device: it could block
+            raise PresentationError('That file is not a PDF.')
+        with open(path, 'rb') as source:
+            head = source.read(1024)
+    except OSError as error:
+        raise PresentationError('That PDF could not be opened.') from error
+    if b'%PDF-' not in head:
+        raise PresentationError('That file is not a PDF.')
+    return path
+
+
+def pdf(path=None):
+    """Present a PDF with pdfpc: the presenter console (notes, timer, next slide) on the laptop's panel, the
+    slides on the projector, or one screen. The presentation runs without the mirror (pdfpc shows the slides
+    itself) and the phone clicks pdfpc directly. The path reaches the supervisor over its private socket only."""
+    path = path or choose_pdf()
+    if not path:
+        return None
+    path = checked_pdf(path)
+    monitors = monitors_or_none()
+    rows = []
+    if len(usable_outputs(monitors)) > 1:
+        result = run([PDFPC, '-M'], timeout=15)
+        rows = parse_pdfpc_monitors(result.stdout) if result.returncode == 0 else []
+    screens = pdfpc_screens(monitors, rows)
+    state = reconcile()
+    started = not state['present']['active']
+    if started:
+        present_on(mirror=False, origin='pdf')
+    try:
+        ask_worker({'op': 'pdf', 'path': path, **screens})
+    except PresentationError:
+        if started:
+            present_off()             # a presentation for this PDF alone ends with it
+        raise
+    return reconcile()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Menus
+# ---------------------------------------------------------------------------------------------------------------
+
+def pick(labels, icons, prompt, *, glyph='presentation', message='', current=None):
+    """The chosen row's index, or None. Rows split into a title and a muted note at ' · '."""
+    rows = [label + '\0icon\x1f' + icon for label, icon in zip(labels, icons)]
+    argv = [GOOSE_PICK, '--dmenu', '--index', '--only-match', '--log-level=none', '--log-no-syslog',
+            '--width=60', '--lines=%d' % min(len(rows), 12), '--prompt=' + prompt, '--goose-icon=' + glyph,
+            '--goose-meta= · ']
+    if message:
+        argv.append('--mesg=' + message)
+    if current is not None:
+        argv.append('--goose-selected=%d' % current)
+    try:
+        result = subprocess.run(argv, input='\n'.join(rows) + '\n', text=True, capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    choice = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r'\d{1,3}', choice) or int(choice) >= len(labels):
+        return None
+    return int(choice)
+
+
+def clock(epoch):
+    return time.strftime('%H:%M', time.localtime(epoch))
+
+
+def overlay_state():
+    """What the overlay shows ({'ink', 'keys', 'spotlight'}: True/False), from its status file; unknown keys or an
+    unreadable file leave the menu's words neutral."""
+    try:
+        value = read_json(OVERLAY_STATUS, {})
+    except (PresentationError, OSError, ValueError):
+        return {}
+    found = {}
+    for key in ('ink', 'keys', 'spotlight'):
+        item = value.get(key)
+        if isinstance(item, dict):
+            item = item.get('active', item.get('on'))
+        if isinstance(item, bool):
+            found[key] = item
+    return found
+
+
+def phone_reachable():
+    """Whether the phone's status (desktop-phone) shows a paired phone that is reachable now: False without it."""
+    try:
+        value = read_json(PHONE_STATUS, {})
+    except (PresentationError, OSError, ValueError):
+        return False
+    device = value.get('device')
+    return (value.get('daemon') == 'running' and isinstance(device, dict) and device.get('paired') is True
+            and device.get('reachable') is True)
+
+
+def present_lease():
+    """The running presentation's lease (its supervisor's pid and what it published), or None."""
+    try:
+        control = read_json(ROOT / 'control.json', {})
+    except (PresentationError, OSError, ValueError):
+        return None
+    lease = holders(control).get('present')
+    return lease if lease_valid(lease) else None
+
+
+def status_line(state):
+    present = state['present']
+    if present['active']:
+        parts = ['Presenting since ' + clock(present['since']) if present['since'] else 'Presenting']
+        if present['mirror']:
+            parts.append('Mirroring %s to %s' % (present['mirror']['from'], present['mirror']['to']))
+        if present['pdf']:
+            parts.append('PDF open')
+        # "GoOSe slides" plays as soon as the presentation runs; the clicker is ready once the phone is there too.
+        if present['clicker'] and phone_reachable():
+            parts.append('Phone clicker ready')
+        return ' · '.join(parts)
+    return 'Not presenting · Presentation mode is ' + {'auto': 'automatic', 'on': 'on', 'off': 'off'}[state['mode']]
+
+
+def present_menu_rows(state, monitors, settings, has_overlay, shown, zoomed, mode_before=None):
+    """The present menu: [(label, icon, action)], each action a tuple naming what runs. mode_before: presentation
+    mode as it was when the running presentation began (a manual "on" comes back when it ends)."""
+    present = state['present']
+    source, targets = mirror_outputs(monitors)
+    rows = []
+    if present['active']:
+        after = 'Presentation mode stays on' if mode_before == 'on' else 'Presentation mode returns to automatic'
+        rows.append(('Stop presenting · ' + after, 'circle-stop', ('present', 'off')))
+    else:
+        note = ('Mirrors to ' + targets[0]) if settings['mirror_on_present'] and targets else 'Hides notifications'
+        rows.append(('Start presenting · ' + note, 'presentation', ('present', 'on')))
+    if present['mirror']:
+        rows.append(('Stop mirroring · %s on %s' % (present['mirror']['from'], present['mirror']['to']), 'cast',
+                     ('mirror', 'off')))
+        rows.append(('Unfreeze the picture · The projector follows the screen again' if present['frozen']
+                     else 'Freeze the picture · The projector holds this frame',
+                     'circle-play' if present['frozen'] else 'circle-pause', ('mirror', 'freeze')))
+    elif source:
+        for target in targets[:3]:
+            note = 'Shows ' + source + ('' if present['active'] else ' and starts presenting')
+            rows.append(('Mirror to ' + target + ' · ' + note, 'cast', ('mirror', 'on', target)))
+    if has_overlay:
+        rows.append(('Stop drawing · Esc' if shown.get('ink') else 'Draw on screen · Super+Shift+I', 'pen-line',
+                     ('overlay', 'ink', 'off' if shown.get('ink') else 'on')))
+        rows.append(('Spotlight off' if shown.get('spotlight') else 'Spotlight · Dims all but the pointer',
+                     'flashlight', ('overlay', 'spotlight', 'toggle')))
+        rows.append(('Hide keys · Super+Shift+K' if shown.get('keys') else 'Show keys · Super+Shift+K', 'keyboard',
+                     ('overlay', 'keys', 'toggle')))
+    rows.append(('Zoom back · Super+Ctrl+Z' if zoomed else 'Zoom 2x · Super+Ctrl+Z', 'zoom-out' if zoomed else 'zoom-in',
+                 ('zoom', 'toggle')))
+    single = not targets or not source
+    rows.append(('Present ' + ('another PDF' if present['pdf'] else 'a PDF') + '… · '
+                 + ('Full screen with notes' if single else 'Notes here, slides on ' + targets[0]), 'file-text', ('pdf',)))
+    if source and (targets or present['mirror']):
+        rows.append(('Mirror settings… · ' + ('Mirrors when you present' if settings['mirror_on_present']
+                                              else 'Mirror by hand'), 'sliders-horizontal', ('settings',)))
+    # Presentation mode's glyph, as on its dock chip, its own menu, the palette and Settings.
+    rows.append(('Presentation mode… · ' + {'auto': 'Automatic', 'on': 'On', 'off': 'Off'}[state['mode']],
+                 'presentation', ('privacy',)))
+    return rows
+
+
+def present_menu():
+    state = reconcile()
+    monitors = monitors_or_none()
+    lease = present_lease() if state['present']['active'] else None
+    rows = present_menu_rows(state, monitors, load_settings(), os.path.exists(OVERLAY), overlay_state(),
+                             zoom_factor() > 1, mode_before=lease.get('mode_before') if lease else None)
+    choice = pick([row[0] for row in rows], [row[1] for row in rows], 'Presenting: ', message=status_line(state))
+    if choice is None:
+        return
+    perform(rows[choice][2])
+
+
+def perform(action):
+    kind = action[0]
+    if kind == 'present':
+        present_on() if action[1] == 'on' else present_off()
+    elif kind == 'mirror':
+        mirror(action[1], *action[2:])
+    elif kind == 'overlay':
+        overlay(*action[1:])
+    elif kind == 'zoom':
+        zoom(action[1])
+    elif kind == 'pdf':
+        pdf()
+    elif kind == 'settings':
+        settings_menu()
+    elif kind == 'privacy':
+        menu()
+
+
+def settings_menu():
+    """Mirror settings: the mirror's picture while it runs (fit, fill, a region), whether presenting mirrors by
+    itself, and the capture method."""
+    state = reconcile()
+    settings = load_settings()
+    mirrored = state['present']['mirror'] is not None
+    rows = []
+    if mirrored:
+        rows += [('Fit the screen · Whole picture, with bars if the shapes differ', 'minimize-2', ('mirror', 'fit')),
+                 ('Fill the projector · Crops the edges', 'maximize-2', ('mirror', 'cover')),
+                 ('Show a region… · Pick it with the pointer', 'square-dashed', ('mirror', 'region')),
+                 ('Show the whole screen', 'monitor', ('mirror', 'full'))]
+    rows.append(('Mirror when you present · ' + ('On' if settings['mirror_on_present'] else 'Off'), 'cast',
+                 ('setting', 'mirror_on_present')))
+    rows.append(('Capture · ' + ('Automatic' if settings['mirror_backend'] == 'auto' else
+                                 'Shared memory, for a projector that stays black'), 'monitor-up',
+                 ('setting', 'mirror_backend')))
+    choice = pick([row[0] for row in rows], [row[1] for row in rows], 'Mirror settings: ', glyph='cast')
+    if choice is None:
+        return
+    action = rows[choice][2]
+    if action[0] == 'mirror':
+        mirror(action[1])
+    elif action[1] == 'mirror_on_present':
+        settings['mirror_on_present'] = not settings['mirror_on_present']
+        save_settings(settings)
+    else:
+        labels = ['Automatic · The fastest capture that works', 'Shared memory · For a projector that stays black']
+        current = BACKENDS.index(settings['mirror_backend'])
+        selected = pick(labels, ['monitor-up', 'monitor-up'], 'Mirror capture: ', glyph='cast', current=current,
+                        message='Applies to the next mirror')
+        if selected is not None:
+            settings['mirror_backend'] = BACKENDS[selected]
+            save_settings(settings)
+
+
+def notify(message):
+    try:
+        subprocess.run([NOTIFY_SEND, '--app-name=Presenting', '--category=goose.presenting', '--expire-time=6000',
+                        '--', 'Presenting', message],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=3, check=False, env=session_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------------------------------------------
+
+ACTIONS = ['watch', 'menu', 'status', 'auto', 'on', 'off', 'toggle', 'acquire', 'release',
+           'present', 'remote', 'mirror', 'zoom', 'pdf', '_present-worker', '_present-cleanup']
+PRESENT_VERBS = ('on', 'off', 'toggle', 'menu')
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    result.add_argument('action', choices=ACTIONS)
+    result.add_argument('argument', nargs='?')
+    result.add_argument('--json', action='store_true')
+    result.add_argument('--notify-errors', action='store_true', help='also show errors in a desktop notification')
+    result.add_argument('--to', help='mirror on: the screen to mirror to (default: the first external one)')
+    result.add_argument('--origin', choices=['manual', 'pdf'], default='manual', help=argparse.SUPPRESS)
+    result.add_argument('--mirror', dest='mirror', action='store_true', default=None,
+                        help='present on: mirror to a projector whatever the setting says')
+    result.add_argument('--no-mirror', dest='mirror', action='store_false',
+                        help='present on: no mirror whatever the setting says')
+    return result
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return command(args)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print('Presentation: ' + str(error), file=sys.stderr)
+        if args.notify_errors:
+            notify(str(error) if isinstance(error, PresentationError) else 'Presentation controls are unavailable.')
+        return 1
+
+
+def command(args):
+    action, argument = args.action, args.argument
+    if action == 'watch':
+        watch(); return 0
+    if action == 'menu':
+        menu(); return 0
+    if action == '_present-worker':
+        return load_worker().serve(Core(), origin=args.origin, mirror=args.mirror, target=args.to)
+    if action == '_present-cleanup':
+        cleanup(); return 0
+    if action == 'remote':
+        code = remote(argument)
+        if code == NOT_PRESENTING:
+            print('Presentation: Not presenting; the click was ignored.', file=sys.stderr)
+        return code
+    if action == 'zoom':
+        zoom(argument); return 0
+    if action == 'acquire':
+        if argument != 'recording':
+            raise PresentationError('Only the local recording lease is supported.')
+        pid = os.getppid(); start = process_start(pid)
+        if not start:
+            raise PresentationError('Recorder process identity is unavailable.')
+        state = reconcile(lambda c:c.update(recording={'pid':pid,'start':start}))
+        if state['active'] and state.get('notification_error'):
+            raise PresentationError('Notification suppression is unavailable; recording was not started.')
+        if state['active'] and state.get('preview_error'):
+            raise PresentationError('Private previews could not be closed; recording was not started.')
+    elif action == 'release':
+        if argument != 'recording':
+            raise PresentationError('Only the local recording lease is supported.')
+        state = reconcile(lambda c:c.pop('recording', None))
+    elif action in ('auto','on','off'):
+        state = reconcile(lambda c:c.update(mode=action))
+    elif action == 'toggle':
+        current = reconcile()
+        state = reconcile(lambda c:c.update(mode='off' if current['active'] else 'on'))
+    elif action == 'present':
+        if argument not in PRESENT_VERBS:
+            raise PresentationError('Use present on, off, toggle or menu.')
+        if argument == 'menu':
+            present_menu(); return 0
+        state = {'on': lambda: present_on(mirror=args.mirror, target=args.to), 'off': present_off,
+                 'toggle': present_toggle}[argument]()
+    elif action == 'mirror':
+        if argument not in MIRROR_VERBS:
+            raise PresentationError('Use mirror ' + ', '.join(MIRROR_VERBS) + '.')
+        state = mirror(argument, args.to)
+    elif action == 'pdf':
+        state = pdf(argument)
+        if state is None:
+            return 0
+    else:
+        state = reconcile()
+    print(json.dumps(state) if args.json else describe(state))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

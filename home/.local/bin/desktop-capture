@@ -1,0 +1,1749 @@
+#!/usr/bin/python3 -I
+"""Local screenshots, screen recordings and the instant replay buffer.
+
+A recording runs in the transient unit xhr1s-screen-recording.service: GPU Screen Recorder when it can
+record the selection (a region on one screen, or a whole screen), else wf-recorder. Instant replay keeps
+the last seconds of one screen in memory in xhr1s-screen-replay.service until a save; its worker and
+GPU Screen Recorder's helpers live in ~/.local/lib/goose-capture."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote
+
+USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+# The modules beside this script's own folder: ~/.local/lib/goose-capture live, the checkout's in a test.
+LIB = Path(__file__).resolve().parents[1] / 'lib/goose-capture'
+
+
+def load_library(name):
+    spec = importlib.util.spec_from_file_location('goose_capture_' + name, str(LIB / (name + '.py')))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+replay = load_library('replay')
+gsr = replay.gsr
+
+UNIT = 'xhr1s-screen-recording.service'
+DESCRIPTION = 'Desktop screen recording (xhr1s)'
+REPLAY_UNIT = 'xhr1s-screen-replay.service'
+REPLAY_DESCRIPTION = 'Desktop instant replay (xhr1s)'
+WF_RECORDER = '/usr/bin/wf-recorder'
+# A unit started by desktop-capture before its worker existed ran wf-recorder itself.
+LEGACY_RECORDER = '/usr/bin/wf-recorder'
+GSR = gsr.GSR
+GSR_KMS = gsr.KMS_SERVER
+HELPER = USER_HOME / '.local/bin/desktop-capture'
+PRESENTATION = USER_HOME / '.local/bin/desktop-presentation'
+# Optional tools of other parts of the desktop: their rows and steps show only when they are installed.
+SHARE = USER_HOME / '.local/bin/desktop-share'
+WEBCAM = USER_HOME / '.local/bin/desktop-webcam'
+# The menus open on the resident palette (fuzzel's dmenu look-alike; fuzzel itself when it is not running).
+GOOSE_PICK = USER_HOME / '.local/bin/goose-pick'
+SATTY = '/usr/bin/satty'
+ZENITY = '/usr/bin/zenity'
+HYPRCTL = '/usr/bin/hyprctl'
+QUICKSHELL = '/usr/bin/quickshell'
+GDBUS = '/usr/bin/gdbus'
+SHELL_CONFIG = USER_HOME / '.config/quickshell/shell.qml'
+CONFIG_PATH = USER_HOME / '.config/xhr1s-desktop/capture.json'
+REPLAY_SETTINGS = USER_HOME / '.config/xhr1s-desktop/replay.json'
+USER_RUNTIME = Path('/run/user') / str(os.getuid())
+RUNTIME = USER_RUNTIME / 'desktop-capture'
+WEBCAM_STATUS = USER_RUNTIME / 'desktop-webcam/status.json'
+LOCK_FILE = USER_RUNTIME / 'goose-lock/lock'
+AUDIO_MODES = ('none', 'system', 'microphone', 'both')
+AUDIO_LABELS = ('No audio', 'System sound', 'Microphone', 'System sound + microphone')
+# Each audio setting has one glyph, in the settings menu and as the header of its chooser: what is
+# recorded is sound (volume-2), the system source an output device (Settings' headphones), the other
+# a microphone. The choosers list values of one kind, so their rows have no tiles, only the check.
+AUDIO_GLYPH = 'volume-2'
+SOURCE_GLYPHS = {'system': 'headphones', 'microphone': 'mic'}
+# The recorder: automatic is GPU Screen Recorder whenever it can record the selection, else wf-recorder.
+ENGINES = ('auto', 'gsr', 'wf-recorder')
+ENGINE_LABELS = ('Automatic', 'GPU Screen Recorder', 'wf-recorder')
+ENGINE_NOTES = ('GPU Screen Recorder when it can, else wf-recorder', '60 FPS, one screen at a time',
+                '30 FPS, any region')
+ENGINE_GLYPH = 'film'
+DEFAULT_CONFIG = {'version': 1, 'audio': 'none', 'system_source': 'default', 'microphone_source': 'default'}
+SOURCE_NAME = re.compile(r'[A-Za-z0-9_.:@-]{1,240}\Z')
+# A Steam game's window class: the fallback for games that games.lua did not tag (see is_game_window).
+STEAM_GAME = re.compile(r'steam_app_\d{1,12}\Z')
+GEOMETRY = re.compile(r'(-?\d{1,6}),(-?\d{1,6}) ([1-9]\d{0,5})x([1-9]\d{0,5})\Z')
+GSR_REGION = re.compile(r'[1-9]\d{0,5}x[1-9]\d{0,5}\+-?\d{1,6}\+-?\d{1,6}\Z')
+ACTIVE = {'active', 'activating', 'deactivating', 'reloading'}
+# A recording: GPU Screen Recorder gets this long to answer its socket (it answers once it records);
+# start_recording waits a little longer for the worker, which may fall back to wf-recorder after it.
+RECORD_READY_SECONDS = 20
+RECORD_READY_POLLS = 150
+# Stopping a GPU Screen Recorder recording: its socket's stop (answered once the file is written), then signals.
+# At worst 20 + 6 + 6 + 3 s: the unit gives its worker 45 s, and a stop command waits 60 s for the unit.
+GSR_STOP_SECONDS = 20
+GSR_STOP_GRACE = 6
+UNIT_STOP_SECONDS = 45
+# Instant replay: `replay on` waits for the worker's first buffering (its gsr gets replay.READY_SECONDS).
+REPLAY_READY_POLLS = 200
+REPLAY_SAVE_SECONDS = 120
+REPLAY_SAVE_LOCK_SECONDS = 20
+REPLAY_VERBS = ('on', 'off', 'toggle', 'save', 'menu', 'status')
+REPLAY_AUDIO_LABELS = {'desktop': 'Desktop audio', 'desktop_microphone': 'Desktop audio and microphone',
+                       'none': 'No sound'}
+NOTE_KINDS = {'screenshot': ('Screenshot', 'desktop-screenshot'), 'recording': ('Screen recording', 'desktop-recording'),
+              'replay': ('Instant replay', 'desktop-replay'), 'capture': ('Capture', 'desktop-capture')}
+
+
+class CaptureError(Exception):
+    pass
+
+
+class ReportedError(CaptureError):
+    """A failure the recording or replay worker has already told the user about."""
+
+
+class CaptureStopped(Exception):
+    pass
+
+
+class GsrStartFailed(Exception):
+    """GPU Screen Recorder did not reach recording; the worker may fall back to wf-recorder."""
+
+
+def notify(message, recording=False, kind=None, summary=None):
+    title, tag = NOTE_KINDS[kind or ('recording' if recording else 'screenshot')]
+    try:
+        subprocess.run(['/usr/bin/notify-send', '--app-name=Desktop capture',
+                        '--hint=string:x-canonical-private-synchronous:' + tag,
+                        '--expire-time=6000', '--', summary or title, message],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def run(argv, *, timeout=10, **kwargs):
+    try:
+        return subprocess.run(argv, stdin=kwargs.pop('stdin', None if 'input' in kwargs else subprocess.DEVNULL),
+                              stdout=kwargs.pop('stdout', subprocess.PIPE),
+                              stderr=subprocess.DEVNULL, timeout=timeout, check=False, **kwargs)
+    except FileNotFoundError as error:
+        raise CaptureError('A capture tool is missing. Install grim, slurp, wl-clipboard and wf-recorder.') from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CaptureError('The capture tool did not respond. No other apps were stopped.') from error
+
+
+def duration(seconds):
+    """A length as the kit words it (GooseStyle.duration): 30 s, 1 min, 1 min 30 s, 2 min."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f'{total} s'
+    rest = total % 60
+    return f'{total // 60} min' + (f' {rest} s' if rest else '')
+
+
+def installed(path):
+    return os.access(path, os.X_OK)
+
+
+def region():
+    result = run(['/usr/bin/slurp'], timeout=120, text=True)
+    if result.returncode != 0:
+        return None
+    geometry = result.stdout.strip()
+    if not GEOMETRY.fullmatch(geometry):
+        raise CaptureError('The selected screen region was invalid.')
+    return geometry
+
+
+def ensure_directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise CaptureError('The capture folder must be a user-owned directory, not a link or shared writable folder.')
+
+
+def reserve_file(kind, home=USER_HOME):
+    folders = {'screenshot': ('Pictures', 'Screenshots', '.png'),
+               'recording': ('Videos', 'Recordings', '.mp4')}
+    parent, child, suffix = folders[kind]
+    base = Path(home) / parent
+    ensure_directory(base)
+    folder = base / child
+    ensure_directory(folder)
+    stamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    path = folder / (kind + '-' + stamp + '-' + secrets.token_hex(4) + suffix)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    return path, fd
+
+
+def reserve_screenshot_in_folder(folder):
+    try:
+        folder = Path(folder).resolve(strict=True)
+        info = folder.lstat()
+    except (OSError, RuntimeError) as error:
+        raise CaptureError('The selected screenshot folder is unavailable.') from error
+    if (not stat.S_ISDIR(info.st_mode) or not os.access(folder, os.W_OK | os.X_OK)):
+        raise CaptureError('The selected screenshot folder is not writable.')
+    stamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    for _ in range(10):
+        path = folder / ('screenshot-' + stamp + '-' + secrets.token_hex(4) + '.png')
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            return path, fd
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise CaptureError('The screenshot could not be saved in the selected folder.') from error
+    raise CaptureError('A unique screenshot filename could not be reserved.')
+
+
+def save_screenshot(source, folder=None):
+    target, fd = reserve_file('screenshot') if folder is None else reserve_screenshot_in_folder(folder)
+    try:
+        with os.fdopen(fd, 'wb') as output, Path(source).open('rb') as image:
+            shutil.copyfileobj(image, output, length=1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+    except (CaptureError, OSError):
+        target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def share(path, kind):
+    """The share sheet for a saved file, as a direct child: the path stays in this process's argv and out
+    of uwsm's journal. False when the sheet is not installed or could not run (then say where it is)."""
+    if not installed(SHARE):
+        return False
+    try:
+        result = subprocess.run([str(SHARE), '--kind', kind, str(path)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode in (0, 2)          # shared, or the sheet was closed
+
+
+def share_last():
+    """The share sheet for the newest capture (desktop-share picks it from the three capture folders)."""
+    if not installed(SHARE):
+        raise CaptureError('Sharing is not installed.')
+    try:
+        subprocess.run([str(SHARE), 'last'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3600, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CaptureError('The share sheet could not open.') from error
+
+
+def screenshot_actions(source):
+    actions = [('Save to ~/Pictures/Screenshots', 'save', 'save'), ('Save to folder…', 'folder-open', 'folder'),
+               ('Copy to clipboard', 'copy', 'copy'), ('Edit in Satty', 'pencil', 'edit')]
+    if installed(SHARE):
+        actions.append(('Share…', 'share-2', 'share'))
+    actions.append(('Discard', 'trash', 'discard'))
+    choice = choose([row[0] for row in actions], 'Screenshot: ', icons=[row[1] for row in actions], glyph='camera')
+    action = actions[choice][2] if choice is not None else 'discard'
+    if action == 'discard':
+        return
+    if action == 'folder':
+        if not os.access(ZENITY, os.X_OK):
+            raise CaptureError('Zenity is unavailable; the screenshot was discarded.')
+        selection = run([ZENITY, '--file-selection', '--directory',
+                         '--title=Save screenshot in folder'], text=True, timeout=300)
+        if selection.returncode:
+            return
+        folder = selection.stdout.rstrip('\n')
+        if not folder:
+            return
+    if action in ('save', 'folder'):
+        path = save_screenshot(source, folder if action == 'folder' else None)
+        notify('Saved: ' + str(path))
+        print(path)
+    elif action == 'share':
+        # Saved first: the region's image is a private temp file that goes once this menu returns.
+        path = save_screenshot(source, None)
+        print(path)
+        if not share(path, 'screenshot'):
+            notify('Saved: ' + str(path))
+    elif action == 'copy':
+        with source.open('rb') as image:
+            if run(['/usr/bin/wl-copy', '--type', 'image/png'], stdin=image, timeout=10).returncode:
+                raise CaptureError('The screenshot could not be copied to the clipboard.')
+        notify('Copied screenshot to clipboard.')
+    elif action == 'edit':
+        if not os.access(SATTY, os.X_OK):
+            raise CaptureError('Satty is not installed; the screenshot was discarded.')
+        with tempfile.TemporaryDirectory(prefix='satty-', dir=runtime()) as private_dir:
+            edited = Path(private_dir) / 'edited.png'
+            result = run([SATTY, '--filename', str(source), '--output-filename', str(edited),
+                          '--copy-command', '/usr/bin/wl-copy', '--actions-on-escape=exit',
+                          '--early-exit=save', '--disable-notifications'], timeout=None)
+            if edited.exists():
+                info = edited.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size == 0:
+                    raise CaptureError('Satty did not produce a safe screenshot file.')
+                path = save_screenshot(edited)
+                notify('Saved edited screenshot: ' + str(path))
+                print(path)
+            elif result.returncode:
+                raise CaptureError('Satty closed without saving the screenshot.')
+
+
+def screenshot(mode):
+    geometry = region() if mode == 'region' else None
+    if mode == 'region' and geometry is None:
+        return
+    if mode == 'region':
+        fd, name = tempfile.mkstemp(prefix='screenshot-', suffix='.png', dir=runtime())
+        path = Path(name)
+    else:
+        path, fd = reserve_file('screenshot')
+    try:
+        with os.fdopen(fd, 'w+b') as output:
+            result = run(['/usr/bin/grim', *(['-g', geometry] if geometry else []), '-'],
+                         stdout=output, timeout=30)
+            if result.returncode or os.fstat(output.fileno()).st_size == 0:
+                raise CaptureError('Screenshot failed; no image was saved.')
+            if mode != 'region':
+                output.seek(0)
+                try:
+                    copied = run(['/usr/bin/wl-copy', '--type', 'image/png'], stdin=output, timeout=10).returncode == 0
+                except CaptureError:
+                    copied = False  # The saved screenshot remains useful if clipboard failed.
+        if mode == 'region':
+            screenshot_actions(path)
+            return
+    except BaseException:
+        if mode != 'region':
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        if mode == 'region':
+            path.unlink(missing_ok=True)
+    notify(('Saved and copied: ' if copied else 'Saved (clipboard unavailable): ') + str(path))
+    print(path)
+
+
+def unit_state(unit, description, worker, expected_token=None, legacy=None):
+    """Whether our transient `unit` is running (with the job `expected_token`, when given). A unit of that
+    name that is not ours (another description, another program) is an error, never touched."""
+    result = run(['/usr/bin/systemctl', '--user', 'show', unit,
+                  '--property=LoadState,ActiveState,Transient,Description,ExecStart'], text=True)
+    if len(result.stdout) > 32768:
+        raise CaptureError('Recording service returned invalid status.')
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if values.get('LoadState') == 'not-found':
+        return False
+    if result.returncode or not values.get('ActiveState'):
+        raise CaptureError('The recording service could not be checked.')
+    if values['ActiveState'] not in ACTIVE:
+        return False
+    start = values.get('ExecStart', '')
+    old_worker = bool(legacy) and start.startswith('{ path=' + legacy + ' ; ')
+    new_worker = (start.startswith('{ path=' + str(HELPER) + ' ; ')
+                  and re.search(r'argv\[\]=' + re.escape(str(HELPER)) + ' ' + re.escape(worker) + r' ([a-f0-9]{32}) ', start))
+    if (values.get('Transient') != 'yes' or values.get('Description') != description
+            or not (old_worker or new_worker)):
+        raise CaptureError('Another service uses the recording name. It was not changed.')
+    if expected_token is not None:
+        return bool(new_worker and new_worker.group(1) == expected_token)
+    return True
+
+
+def recording_state(expected_token=None):
+    return unit_state(UNIT, DESCRIPTION, '_record-worker', expected_token, legacy=LEGACY_RECORDER)
+
+
+def replay_unit_state(expected_token=None):
+    return unit_state(REPLAY_UNIT, REPLAY_DESCRIPTION, '_replay-worker', expected_token)
+
+
+@contextmanager
+def record_lock(directory=None):
+    folder = Path(directory) if directory else RUNTIME
+    ensure_directory(folder)
+    fd = os.open(folder / 'recording.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise CaptureError('The recording lock is not a private regular file.')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise CaptureError('Another capture selection is open; finish it or press Escape.') from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def stop_recording(expected_token=None, quiet=False):
+    """Stop the recording. Returns its status once it is over (None when none was running); the worker
+    has written it, the file is final and the presentation lease is released by then."""
+    if not recording_state(expected_token):
+        if not quiet:
+            notify('No desktop recording is running.', recording=True)
+        return None
+    try:
+        token = expected_token or read_status().get('run_id')
+    except CaptureError:
+        token = None
+    result = run(['/usr/bin/systemctl', '--user', 'stop', UNIT], timeout=UNIT_STOP_SECONDS + 15)
+    if result.returncode or recording_state(expected_token):
+        raise CaptureError('Recording did not stop cleanly. Check the recording service.')
+    try:
+        status = read_status()
+    except CaptureError:
+        return {}
+    return status if token and status.get('run_id') == token else {}
+
+
+def finished_output(status):
+    """The file of a recording that ended well, or None."""
+    if not status or status.get('phase') != 'finished' or not isinstance(status.get('output'), str):
+        return None
+    path = Path(status['output'])
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if (path.parent != USER_HOME / 'Videos/Recordings' or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_size == 0):
+        return None
+    return path
+
+
+def is_game_window(window):
+    """Whether a `hyprctl -j` window object is a game: games.lua tags games `game` (listed as `game*`, a dynamic
+    tag), as the dock's game mode (PanelVisibility.js) reads it; the Steam class is the fallback."""
+    if not isinstance(window, dict):
+        return False
+    tags = window.get('tags')
+    if isinstance(tags, list) and any(tag in ('game', 'game*') for tag in tags):
+        return True
+    name = window.get('class') or window.get('initialClass')
+    return isinstance(name, str) and STEAM_GAME.fullmatch(name) is not None
+
+
+def game_focused():
+    """Whether a game has the focus: a window tagged `game` (or a Steam game's class), as the dock's game mode tells games.
+    Over a game banners are hidden and the dock too, and the share sheet would take the game's keyboard,
+    so the on-screen indicator answers instead. False when Hyprland can't be asked."""
+    try:
+        result = run([HYPRCTL, '-j', 'activewindow'], text=True, timeout=3)
+    except CaptureError:
+        return False
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        return False
+    try:
+        window = json.loads(result.stdout)
+    except ValueError:
+        return False
+    return is_game_window(window)
+
+
+def after_stop(status):
+    """What follows a recording the user stopped, outside the recording lock: its share sheet, or a note
+    where it is. A failure was told already, by the worker. Over a game the sheet never opens (it would
+    take the game's keyboard): the on-screen indicator says it was saved, and "Share last capture" in the
+    capture menu shares it later."""
+    if status is None or status.get('phase') == 'failed':
+        return
+    path = finished_output(status)
+    if path is not None:
+        if game_focused():
+            indicate('recording-saved')
+            notify('Recording saved: ' + str(path), recording=True)
+        elif not share(path, 'recording'):
+            notify('Recording saved: ' + str(path), recording=True)
+    elif status.get('phase') == 'finished':
+        notify('Recording stopped. No video was saved.', recording=True)
+    else:
+        notify('Recording stopped. Files are in ~/Videos/Recordings.', recording=True)
+
+
+def runtime():
+    ensure_directory(RUNTIME)
+    if RUNTIME.stat().st_mode & 0o077:
+        raise CaptureError('Capture runtime must be private to this user.')
+    return RUNTIME
+
+
+def write_json(path, value):
+    descriptor, temporary = tempfile.mkstemp(prefix='.capture-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w') as output:
+            json.dump(value, output)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def read_json(path, default=None):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return default
+    with os.fdopen(descriptor, 'r') as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 32768):
+            raise CaptureError('Capture metadata must be a private regular file.')
+        try:
+            return json.load(source)
+        except (ValueError, UnicodeError):
+            raise CaptureError('Capture metadata is invalid.') from None
+
+
+def validate_config(config):
+    """Recording settings as saved: version 1 (audio and sources) or 2 (with an optional recorder). Returns
+    them in version 2's form; version 1 means the automatic recorder."""
+    version = config.get('version') if isinstance(config, dict) else None
+    keys = set(config) if isinstance(config, dict) else set()
+    base = set(DEFAULT_CONFIG)
+    if (type(version) is not int or version not in (1, 2)
+            or (version == 1 and keys != base) or (version == 2 and not base <= keys <= base | {'engine'})
+            or config['audio'] not in AUDIO_MODES
+            or config.get('engine', 'auto') not in ENGINES
+            or any(not isinstance(config[key], str) or not SOURCE_NAME.fullmatch(config[key])
+                   for key in ('system_source', 'microphone_source'))):
+        raise CaptureError('Recording settings are invalid; select audio sources in Capture settings.')
+    return {'version': 2, 'audio': config['audio'], 'system_source': config['system_source'],
+            'microphone_source': config['microphone_source'], 'engine': config.get('engine', 'auto')}
+
+
+def load_config():
+    return validate_config(read_json(CONFIG_PATH, dict(DEFAULT_CONFIG)))
+
+
+def save_config(config):
+    config = validate_config(config)
+    ensure_directory(CONFIG_PATH.parent)
+    write_json(CONFIG_PATH, config)
+
+
+def read_status():
+    value = read_json(runtime() / 'status.json', {})
+    if not isinstance(value, dict):
+        raise CaptureError('Recording status is invalid.')
+    return value
+
+
+def publish(journal, *, recording, phase, error=None):
+    state = {'recording': recording, 'started_at': journal['started_at'],
+             'audio': journal['config']['audio'], 'phase': phase, 'run_id': journal['run_id'],
+             'output': journal['output'], 'worker_pid': journal.get('worker_pid'),
+             'engine': journal.get('engine', 'wf-recorder'), 'mode': journal.get('mode', 'region'),
+             'monitor': journal.get('monitor'), 'fallback': journal.get('fallback'),
+             'updated_at': time.time(), 'error': error}
+    write_json(runtime() / 'status.json', state)
+
+
+def status_json():
+    active = recording_state()
+    result = read_status()
+    if not result:
+        result = {'started_at': None, 'audio': 'none', 'phase': 'recording' if active else 'idle', 'error': None}
+    result['recording'] = active
+    if not active and result.get('phase') in {'starting', 'recording', 'stopping'}:
+        result.update(phase='interrupted', error='The recording service is no longer running.')
+    return result
+
+
+def pulse_json(kind):
+    result = run(['/usr/bin/pactl', '-f', 'json', 'list', kind], text=True, timeout=5)
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise CaptureError('The audio service could not be queried.')
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        raise CaptureError('The audio service returned invalid device information.') from None
+    if not isinstance(value, list) or len(value) > 4096:
+        raise CaptureError('The audio service returned too many devices.')
+    return value
+
+
+def sources():
+    devices = []
+    for item in pulse_json('sources'):
+        if not isinstance(item, dict):
+            continue
+        name = item.get('name')
+        if not isinstance(name, str) or not SOURCE_NAME.fullmatch(name) or name.startswith('desktop_capture_'):
+            continue
+        monitor = bool(item.get('monitor_source')) or item.get('monitor_of_sink') not in (None, '', -1, 4294967295)
+        monitor = monitor or name.endswith('.monitor')
+        description = re.sub(r'[\x00-\x1f\x7f]', ' ', str(item.get('description', name)))[:180]
+        devices.append({'name': name, 'description': description, 'monitor': monitor,
+                        'sink': item.get('monitor_source', '')})
+    return devices
+
+
+def resolve_sources(config):
+    if config['audio'] == 'none':
+        return {}
+    devices = sources()
+    resolved = {}
+    for kind in ('system', 'microphone'):
+        if config['audio'] not in (kind, 'both'):
+            continue
+        requested = config[kind + '_source']
+        if requested == 'default':
+            result = run(['/usr/bin/pactl', 'get-default-sink' if kind == 'system' else 'get-default-source'], text=True, timeout=5)
+            selected = result.stdout.strip()
+            if result.returncode or not SOURCE_NAME.fullmatch(selected):
+                raise CaptureError('The default ' + kind + ' audio device is unavailable.')
+            matches = [device for device in devices if (
+                device['sink'] == selected or device['name'] == selected + '.monitor')]
+            requested = matches[0]['name'] if kind == 'system' and matches else selected
+        matches = [device for device in devices if device['name'] == requested and device['monitor'] == (kind == 'system')]
+        if not matches:
+            raise CaptureError('The selected ' + kind + ' audio source is disconnected or unavailable.')
+        resolved[kind] = matches[0]['name']
+    return resolved
+
+
+def check_named_sources(config):
+    """GPU Screen Recorder follows a default device by itself; a chosen source must be there now."""
+    named = [kind for kind in ('system', 'microphone')
+             if config['audio'] in (kind, 'both') and config[kind + '_source'] != 'default']
+    if not named:
+        return
+    devices = sources()
+    for kind in named:
+        if not any(device['name'] == config[kind + '_source'] and device['monitor'] == (kind == 'system')
+                   for device in devices):
+            raise CaptureError('The selected ' + kind + ' audio source is disconnected or unavailable.')
+
+
+def journal_path(token):
+    if not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{32}', token):
+        raise CaptureError('Invalid recording job identity.')
+    return runtime() / (token + '.json')
+
+
+def read_journal(token):
+    journal = read_json(journal_path(token))
+    if not isinstance(journal, dict) or journal.get('run_id') != token:
+        raise CaptureError('Recording job metadata is unavailable.')
+    validate_config(journal.get('config'))
+    return journal
+
+
+def save_journal(journal):
+    write_json(journal_path(journal['run_id']), journal)
+
+
+def load_module(journal, name, arguments):
+    journal['intents'].append({'name': name, 'arguments': arguments})
+    save_journal(journal)  # Reconcile a crash between creation and receipt of its ID.
+    result = run(['/usr/bin/pactl', 'load-module', name, *arguments], text=True, timeout=5)
+    if result.returncode or not re.fullmatch(r'\d{1,10}', result.stdout.strip()):
+        raise CaptureError('The recording audio mixer could not be started.')
+    journal['modules'].append({'id': int(result.stdout.strip()), 'name': name})
+    save_journal(journal)
+
+
+def prepare_audio(journal, checkpoint=lambda: None):
+    checkpoint()
+    selected = resolve_sources(journal['config'])
+    mode = journal['config']['audio']
+    if mode == 'none':
+        return None
+    if mode != 'both':
+        return selected[mode]
+    sink = 'desktop_capture_' + journal['run_id']
+    checkpoint()
+    # pactl joins argv with spaces into Pulse's argument grammar, so the
+    # complete property list needs its own literal quotation marks.
+    load_module(journal, 'module-null-sink', ['sink_name=' + sink, 'rate=48000', 'channels=2',
+                'sink_properties="device.description=Desktop_recording_mix node.virtual=true priority.session=-10000"'])
+    for name in ('system', 'microphone'):
+        checkpoint()
+        load_module(journal, 'module-loopback', ['source=' + selected[name], 'sink=' + sink,
+                    'latency_msec=50', 'source_dont_move=true', 'sink_dont_move=true',
+                    'source_output_properties="node.dont-fallback=true node.dont-move=true"',
+                    'sink_input_properties="node.dont-fallback=true node.dont-move=true"'])
+    return sink + '.monitor'
+
+
+def pulse_modules():
+    # This pactl/PipeWire version omits module IDs from JSON output. The short
+    # listing carries exact numeric IDs; only our single-line module types matter.
+    result = run(['/usr/bin/pactl', 'list', 'short', 'modules'], text=True, timeout=5)
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise CaptureError('Recording audio module ownership could not be checked.')
+    modules = []
+    for line in result.stdout.splitlines():
+        fields = line.split('\t', 3)
+        if (len(fields) >= 3 and re.fullmatch(r'\d{1,10}', fields[0])
+                and fields[1] in {'module-null-sink', 'module-loopback'}):
+            modules.append({'index': int(fields[0]), 'name': fields[1], 'argument': fields[2]})
+    return modules
+
+
+def cleanup_modules(journal):
+    if not journal.get('intents'):
+        return True
+    sink = 'desktop_capture_' + journal['run_id']
+    modules = pulse_modules()
+    owned = []
+    for item in modules:
+        name, identity = item.get('name'), item.get('index')
+        if name not in {intent['name'] for intent in journal['intents']} or type(identity) is not int:
+            continue
+        try:
+            arguments = shlex.split(item.get('argument', ''))
+        except (ValueError, TypeError):
+            continue
+        marker = ('sink_name=' if name == 'module-null-sink' else 'sink=') + sink
+        if marker in arguments and name in {'module-null-sink', 'module-loopback'}:
+            owned.append((name, identity))
+    # Loopbacks first, then their sink. IDs must still belong to this unique run,
+    # so restarting Pulse cannot make a reused numeric ID target another module.
+    complete = True
+    for name, identity in sorted(owned, key=lambda item: item[0] == 'module-null-sink'):
+        result = run(['/usr/bin/pactl', 'unload-module', str(identity)], timeout=3)
+        complete = result.returncode == 0 and complete
+    if complete:
+        journal['modules'] = []
+        journal['intents'] = []
+        save_journal(journal)
+    return complete
+
+
+def presentation(action):
+    result = run([str(PRESENTATION), action, 'recording'], timeout=5)
+    if result.returncode:
+        raise CaptureError('Recording presentation mode could not be updated.')
+
+
+def cleanup_recording(token, error=None):
+    journal = read_journal(token)
+    error = error or journal.get('error')
+    try:
+        if not cleanup_modules(journal):
+            error = error or 'Recording stopped, but its audio mixer cleanup needs attention.'
+    except CaptureError:
+        error = error or 'Recording stopped; its audio mixer cleanup will be retried.'
+    current = read_status()
+    if current.get('run_id') == token:
+        if journal.get('phase') not in {'finished', 'failed'}:
+            error = error or 'The recording worker stopped unexpectedly; the partial file was preserved.'
+        publish(journal, recording=False, phase='failed' if error else 'finished', error=error or journal.get('error'))
+        if journal.get('presentation_requested'):
+            try:
+                presentation('release')
+                journal['presentation_requested'] = False
+                save_journal(journal)
+            except CaptureError:
+                publish(journal, recording=False, phase='failed', error='Recording stopped; presentation cleanup needs attention.')
+        # Told once, and only now: while the lease held presentation mode, banners were invisible.
+        if error and not journal.get('notified'):
+            journal['notified'] = True
+            save_journal(journal)
+            notify(error, recording=True)
+    return 1 if error else 0
+
+
+# ------------------------------------------------------------------------------------------------ recorders
+
+def read_monitors():
+    """Hyprland's monitors, or [] when Hyprland can't be asked."""
+    try:
+        result = run([HYPRCTL, '-j', 'monitors'], text=True, timeout=5)
+    except CaptureError:
+        return []
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        return []
+    return gsr.parse_monitors(result.stdout)
+
+
+def plan_recording(config, mode, geometry=None, monitors=None):
+    """Which recorder records what: {'engine', 'mode', 'geometry' (x,y WxH), 'target' (GPU Screen Recorder's
+    capture source: a monitor or WxH+X+Y), 'monitor' (the whole screen it records; None for a region)}.
+
+    The journal and status.json carry `monitor` as it is here: a reader such as desktop-webcam takes a
+    `monitor` for the whole screen and finds a region's screen and area from `geometry`, so a region
+    never names its screen (gsr finds that from the region's position by itself)."""
+    monitors = read_monitors() if monitors is None else monitors
+    if mode == 'screen':
+        monitor = gsr.focused_monitor(monitors)
+        if monitor is None:
+            raise CaptureError("The focused screen couldn't be found.")
+        geometry, target = gsr.monitor_geometry(monitor), monitor['name']
+    else:
+        x, y, width, height = (int(value) for value in GEOMETRY.fullmatch(geometry).groups())
+        monitor = gsr.monitor_for_region(monitors, x, y, width, height)
+        target = gsr.region_target(x, y, width, height)
+    plan = {'mode': mode, 'geometry': geometry, 'target': target,
+            'monitor': monitor['name'] if mode == 'screen' else None}
+    engine = config['engine']
+    if engine == 'wf-recorder':
+        return {**plan, 'engine': 'wf-recorder'}
+    usable, why = gsr.available(GSR, GSR_KMS)
+    if not usable:
+        if engine == 'gsr':
+            raise CaptureError(why + ' Choose Automatic or wf-recorder in Recording settings.')
+        return {**plan, 'engine': 'wf-recorder'}
+    if mode == 'region' and monitor is None:
+        if engine == 'gsr':
+            raise CaptureError('This region is on more than one screen, and GPU Screen Recorder records one '
+                               'screen at a time. Choose a region on one screen.')
+        return {**plan, 'engine': 'wf-recorder'}
+    if mode == 'region' and engine == 'auto' and monitor['transform']:
+        return {**plan, 'engine': 'wf-recorder'}        # a rotated screen's region: the proven path
+    return {**plan, 'engine': 'gsr'}
+
+
+class WfRecorder:
+    """wf-recorder through the compositor: any region, CPU x264 at 30 FPS. It runs in a session of its own
+    and is stopped by its process group."""
+    engine = 'wf-recorder'
+
+    def __init__(self, journal, path, audio_source):
+        target = (['-o', journal['monitor']] if journal.get('mode') == 'screen' and journal.get('monitor')
+                  else ['-g', journal['geometry']])
+        command = [WF_RECORDER, '-y', *target, '-f', str(path), '-r', '30',
+                   '-c', 'libx264', '-p', 'preset=veryfast', '-p', 'crf=23', '-x', 'yuv420p']
+        if audio_source:
+            command.extend(['--audio-backend=pulse', '--audio=' + audio_source, '-C', 'aac', '-R', '48000'])
+        self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.25)
+        if self.process.poll() is not None:
+            raise CaptureError('Recorder exited at startup; no recording continues.')
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def stop(self):
+        os.killpg(self.process.pid, signal.SIGINT)
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=3)
+            raise CaptureError('Recorder needed a forced stop; the partial video may be incomplete.')
+
+    def check(self):
+        if self.process.returncode not in (0, -signal.SIGINT):
+            raise CaptureError('Recorder exited with an error; the partial video was preserved.')
+
+    def kill(self):
+        try:
+            os.killpg(self.process.pid, signal.SIGINT)
+            self.process.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=3)
+            except OSError:
+                pass
+
+
+class GsrRecorder:
+    """GPU Screen Recorder by monitor (KMS): H.264 on the screen's own GPU at 60 FPS, AAC sound. Ready
+    once its socket answers; stopped through that socket (which answers once the file is written), and
+    signalled by its pid only (gsr-kms-server shares its process group)."""
+    engine = 'gsr'
+
+    def __init__(self, journal, path, aborted):
+        config = journal['config']
+        check_named_sources(config)
+        self.sound = config['audio'] != 'none'
+        self.ipc = runtime() / ('rec-' + journal['run_id'][:16] + '.sock')
+        command = gsr.record_command(journal['target'], path, self.ipc,
+                                     gsr.audio_arguments(config['audio'], config['system_source'], config['microphone_source']),
+                                     gsr=GSR)
+        # gsr's own words (paths, devices) stay in a private file beside the journal, never in a log.
+        log = os.open(runtime() / (journal['run_id'] + '.log'),
+                      os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=log, start_new_session=True)
+        except OSError as error:
+            raise GsrStartFailed("GPU Screen Recorder couldn't be started.") from error
+        finally:
+            os.close(log)
+        try:
+            gsr.request(self.ipc, 'set-paused', False, timeout=RECORD_READY_SECONDS,
+                        connect_patience=RECORD_READY_SECONDS,
+                        abort=lambda: aborted() or self.process.poll() is not None)
+        except gsr.IpcError:
+            if aborted():
+                self.kill()
+                raise CaptureStopped() from None
+            # Its socket closes as it exits, a moment before it can be reaped: give the exit that moment.
+            try:
+                code = self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.kill()
+                raise GsrStartFailed("GPU Screen Recorder didn't start in time.") from None
+            self.forget_socket()
+            raise GsrStartFailed(gsr.exit_message(code, sound=self.sound)) from None
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def stop(self):
+        _, how = gsr.stop_recording(self.process, self.ipc, ipc_timeout=GSR_STOP_SECONDS, grace=GSR_STOP_GRACE)
+        self.forget_socket()
+        if how == 'killed':
+            raise CaptureError('Recorder needed a forced stop; the partial video may be incomplete.')
+
+    def check(self):
+        code = self.process.returncode
+        if code not in (0, -signal.SIGINT):
+            raise CaptureError(gsr.exit_message(code, sound=self.sound) + ' The partial video was preserved.')
+
+    def kill(self):
+        if self.process.poll() is None:
+            gsr.signal_pid(self.process, signal.SIGINT)
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                gsr.signal_pid(self.process, signal.SIGKILL)
+                self.process.wait(timeout=3)
+        self.forget_socket()
+
+    def forget_socket(self):
+        try:
+            if stat.S_ISSOCK(self.ipc.lstat().st_mode):
+                self.ipc.unlink()
+        except OSError:
+            pass
+
+
+def valid_journal_target(journal):
+    engine, mode = journal.get('engine', 'wf-recorder'), journal.get('mode', 'region')
+    monitor, target = journal.get('monitor'), journal.get('target')
+    if engine not in ('gsr', 'wf-recorder') or mode not in ('region', 'screen'):
+        return False
+    if monitor is not None and (not isinstance(monitor, str) or not gsr.MONITOR_NAME.fullmatch(monitor)):
+        return False
+    if mode == 'screen' and monitor is None:
+        return False
+    if engine == 'gsr' and not (isinstance(target, str)
+                                and (GSR_REGION.fullmatch(target) or (mode == 'screen' and target == monitor))):
+        return False
+    return True
+
+
+def record_worker(token):
+    if not re.fullmatch(r'[a-f0-9]{32}', os.environ.get('INVOCATION_ID', '')):
+        raise CaptureError('Start recording through the desktop recording service.')
+    journal = read_journal(token)
+    config = validate_config(journal['config'])
+    path = Path(journal['output'])
+    expected_parent = USER_HOME / 'Videos/Recordings'
+    info = path.lstat()
+    if (path.parent != expected_parent or not re.fullmatch(r'recording-[0-9_-]+-[a-f0-9]{8}\.mp4', path.name)
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size):
+        raise CaptureError('The reserved recording file is unsafe.')
+    if not GEOMETRY.fullmatch(journal['geometry']):
+        raise CaptureError('Recording geometry is invalid.')
+    if not valid_journal_target(journal):
+        raise CaptureError('Recording target is invalid.')
+    engine = journal.get('engine', 'wf-recorder')
+    stopped = False
+    def request_stop(*_):
+        nonlocal stopped
+        stopped = True
+    def checkpoint():
+        if stopped:
+            raise CaptureStopped()
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    recorder = None
+    error = None
+    try:
+        journal.update(phase='starting', presentation_requested=True, worker_pid=os.getpid())
+        save_journal(journal)
+        publish(journal, recording=True, phase='starting')
+        presentation('acquire')
+        if engine == 'gsr':
+            try:
+                recorder = GsrRecorder(journal, path, lambda: stopped)
+            except GsrStartFailed as failure:
+                if config['engine'] != 'auto':
+                    raise CaptureError(str(failure)) from None
+                # Automatic: the same recording with wf-recorder, which needs nothing of the GPU's; why is
+                # kept for `record-status --json`.
+                engine = 'wf-recorder'
+                journal.update(engine=engine, fallback=str(failure))
+                save_journal(journal)
+                publish(journal, recording=True, phase='starting')
+        checkpoint()
+        if engine == 'wf-recorder':
+            audio_source = prepare_audio(journal, checkpoint)
+            checkpoint()
+            recorder = WfRecorder(journal, path, audio_source)
+        journal.update(phase='recording')
+        save_journal(journal)
+        publish(journal, recording=True, phase='recording')
+        while recorder.alive() and not stopped:
+            time.sleep(0.15)
+        if stopped and recorder.alive():
+            publish(journal, recording=True, phase='stopping')
+            recorder.stop()
+        recorder.check()
+    except CaptureStopped:
+        pass
+    except (CaptureError, OSError, subprocess.SubprocessError) as failure:
+        error = str(failure) if isinstance(failure, CaptureError) else 'Recording failed; the recording process and audio mixer are being cleaned up.'
+    finally:
+        if recorder is not None and recorder.alive():
+            recorder.kill()
+        journal.update(phase='failed' if error else 'finished', error=error)
+        save_journal(journal)
+        cleanup_recording(token, error)
+        if path.exists() and path.stat().st_size == 0:
+            path.unlink()
+        if not error:
+            # gsr's log is kept for a recording that failed (the reason is in it), dropped for one that worked.
+            (RUNTIME / (token + '.log')).unlink(missing_ok=True)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 1 if error else 0
+
+
+# ------------------------------------------------------------------------------------------------ menus
+
+def choose(labels, prompt, *, icons=None, glyph='camera', meta=None, current=None, message=None):
+    """The index of the chosen row, or None. glyph: the menu's header glyph; meta: what splits a row into
+    its title and a muted note; current: the row of a chooser's current value (checked, and where the
+    cursor starts); message: a status line under the rows."""
+    rows = labels
+    if icons is not None:
+        if len(icons) != len(labels):
+            raise CaptureError('Menu icons must match their entries.')
+        rows = [label + '\0icon\x1f' + icon for label, icon in zip(labels, icons)]
+    # Only a row can be chosen: typed digits are no index.
+    argv = [str(GOOSE_PICK), '--dmenu', '--index', '--only-match', '--prompt=' + prompt, '--goose-icon=' + glyph]
+    if message:
+        argv.append('--mesg=' + message)
+    if meta:
+        argv.append('--goose-meta=' + meta)
+    if current is not None:
+        argv.append('--goose-selected=%d' % current)
+    result = run(argv, input='\n'.join(rows) + '\n', text=True, timeout=300)
+    if result.returncode or not re.fullmatch(r'\d{1,4}', result.stdout.strip()):
+        return None
+    selected = int(result.stdout.strip())
+    return selected if selected < len(labels) else None
+
+
+def config_menu():
+    config = validate_config(load_config())
+    while True:
+        choice = choose(['Audio: ' + AUDIO_LABELS[AUDIO_MODES.index(config['audio'])],
+                         'System source: ' + config['system_source'],
+                         'Microphone source: ' + config['microphone_source'],
+                         'Recorder: ' + ENGINE_LABELS[ENGINES.index(config['engine'])], 'Done'], 'Recording settings: ',
+                        icons=[AUDIO_GLYPH, SOURCE_GLYPHS['system'], SOURCE_GLYPHS['microphone'], ENGINE_GLYPH, 'check'],
+                        glyph='video', meta=': ')
+        if choice is None or choice == 4:
+            return
+        if choice == 0:
+            selected = choose(list(AUDIO_LABELS), 'Record audio: ', glyph=AUDIO_GLYPH,
+                              current=AUDIO_MODES.index(config['audio']))
+            if selected is not None:
+                config['audio'] = AUDIO_MODES[selected]
+        elif choice == 3:
+            selected = choose([label + ' · ' + note for label, note in zip(ENGINE_LABELS, ENGINE_NOTES)],
+                              'Recorder: ', glyph=ENGINE_GLYPH, meta=' · ', current=ENGINES.index(config['engine']))
+            if selected is not None:
+                config['engine'] = ENGINES[selected]
+        else:
+            kind = 'system' if choice == 1 else 'microphone'
+            devices = [device for device in sources() if device['monitor'] == (kind == 'system')]
+            default_label = 'Default output monitor' if kind == 'system' else 'Default microphone'
+            try:
+                selected = resolve_sources({**config, 'audio': kind, kind + '_source': 'default'})[kind]
+                current = next(device for device in devices if device['name'] == selected)
+                default_label += ' · ' + current['description']
+            except (CaptureError, StopIteration):
+                default_label += ' · unavailable'
+            labels = [default_label]
+            labels.extend(device['description'] + ' · ' + device['name'] for device in devices)
+            saved = config[kind + '_source']
+            names = [device['name'] for device in devices]
+            # The saved source's row, unless it is unplugged (no row to mark).
+            marked = 0 if saved == 'default' else names.index(saved) + 1 if saved in names else None
+            selected = choose(labels, kind.title() + ' source: ', glyph=SOURCE_GLYPHS[kind], meta=' · ', current=marked)
+            if selected is not None:
+                config[kind + '_source'] = 'default' if selected == 0 else devices[selected - 1]['name']
+        save_config(config)
+
+
+def webcam_visible():
+    """Whether the camera bubble shows, from desktop-webcam's status (False when it can't be read)."""
+    try:
+        value = replay.read_private_json(WEBCAM_STATUS, {})
+    except (OSError, replay.ReplayError):
+        return False
+    return isinstance(value, dict) and value.get('visible') is True
+
+
+def toggle_webcam():
+    if not installed(WEBCAM):
+        raise CaptureError('The camera bubble is not installed.')
+    try:
+        subprocess.run([str(WEBCAM), 'toggle'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CaptureError("The camera bubble didn't respond.") from error
+
+
+def capture_menu():
+    active = recording_state()
+    try:
+        replay_on_now = read_replay_state().get('active') is True
+    except CaptureError:
+        replay_on_now = False
+    rows = [('Screenshot selected region', 'square-dashed', 'region'), ('Screenshot full desktop', 'monitor', 'full')]
+    if active:
+        rows.append(('Stop recording', 'circle-stop', 'stop'))
+    else:
+        rows += [('Record selected region', 'video', 'record-region'), ('Record screen', 'monitor', 'record-screen')]
+    rows.append(('Instant replay…' + (' · On' if replay_on_now else ''), 'rotate-ccw-clock', 'replay'))
+    if installed(WEBCAM):
+        rows.append(('Camera bubble' + (' · On' if webcam_visible() else ''), 'webcam', 'webcam'))
+    if installed(SHARE):
+        rows.append(('Share last capture', 'share-2', 'share-last'))
+    rows.append(('Recording settings', 'sliders-horizontal', 'settings'))
+    choice = choose([row[0] for row in rows], 'Capture: ', icons=[row[1] for row in rows], glyph='camera', meta=' · ')
+    action = rows[choice][2] if choice is not None else None
+    if action in ('region', 'full'):
+        screenshot(action)
+    elif action == 'stop':
+        status = None
+        with record_lock():
+            if recording_state():
+                status = stop_recording()
+        after_stop(status)
+    elif action in ('record-region', 'record-screen'):
+        with record_lock():
+            if not recording_state():
+                start_recording('screen' if action == 'record-screen' else 'region')
+    elif action == 'replay':
+        replay_menu()
+    elif action == 'webcam':
+        toggle_webcam()
+    elif action == 'share-last':
+        share_last()
+    elif action == 'settings':
+        config_menu()
+
+
+# ------------------------------------------------------------------------------------------------ recording
+
+def start_recording(mode='region'):
+    geometry = None
+    if mode == 'region':
+        geometry = region()
+        if geometry is None:
+            return
+        # MP4/H.264 needs even output dimensions; the region stays inside selection.
+        x, y, width, height = (int(value) for value in GEOMETRY.fullmatch(geometry).groups())
+        width, height = width - width % 2, height - height % 2
+        if min(width, height) < 2:
+            raise CaptureError('Choose a recording region at least two pixels wide and tall.')
+        geometry = f'{x},{y} {width}x{height}'
+    config = load_config()
+    plan = plan_recording(config, mode, geometry)
+    path, fd = reserve_file('recording')
+    os.close(fd)
+    token = secrets.token_hex(16)
+    # Journal configuration before unit start, including cleanup ownership.
+    journal = {'run_id': token, 'config': config, 'geometry': plan['geometry'], 'output': str(path),
+               'started_at': time.time(), 'modules': [], 'intents': [], 'phase': 'queued',
+               'engine': plan['engine'], 'mode': mode, 'target': plan['target'], 'monitor': plan['monitor']}
+    write_json(runtime() / (token + '.json'), journal)
+    try:
+        result = run(['/usr/bin/systemd-run', '--user', '--quiet', '--collect', '--service-type=exec',
+                      '--unit=' + UNIT, '--description=' + DESCRIPTION,
+                      '--property=PartOf=graphical-session.target', '--property=After=graphical-session.target',
+                      '--property=KillSignal=SIGINT', '--property=TimeoutStopSec=%ds' % UNIT_STOP_SECONDS,
+                      '--property=KillMode=mixed', '--property=UMask=0077',
+                      '--property=StandardInput=null', '--property=Nice=5',
+                      '--property=ExecStopPost=' + str(HELPER) + ' _record-cleanup ' + token,
+                      '--', str(HELPER), '_record-worker', token], timeout=15)
+        if result.returncode:
+            raise CaptureError('Recording could not start. Existing recordings were not stopped.')
+        ready = False
+        state = {}
+        for _ in range(RECORD_READY_POLLS):
+            state = read_status()
+            if state.get('run_id') == token and state.get('phase') == 'recording':
+                ready = recording_state(token)
+                break
+            if state.get('run_id') == token and state.get('error'):
+                raise ReportedError(state['error'])
+            if not recording_state(token):
+                # It ended: perhaps a failure it wrote just after the read above.
+                state = read_status()
+                if state.get('run_id') == token and state.get('error'):
+                    raise ReportedError(state['error'])
+                break
+            time.sleep(0.2)
+        if not ready:
+            raise CaptureError('Recorder did not become ready; the recording job was stopped.')
+    except (CaptureError, OSError, KeyboardInterrupt):
+        # A systemd-run timeout can happen after the manager accepted the job.
+        # Stop only this new token, even when the submission result was lost; the failure that got here is
+        # the one to tell, whatever this cleanup meets.
+        try:
+            stop_recording(expected_token=token, quiet=True)
+        except CaptureError:
+            pass
+        if path.exists() and path.stat().st_size == 0:
+            path.unlink()
+        raise
+    engine = state.get('engine', plan['engine'])
+    what = 'the selected region' if mode == 'region' else plan['monitor']
+    keys = 'Ctrl+Print' if mode == 'region' else 'Super+Ctrl+Print'
+    sound = AUDIO_LABELS[AUDIO_MODES.index(config['audio'])]
+    notify(f'Recording {what} ({60 if engine == "gsr" else 30} FPS, {sound[0].lower() + sound[1:]}). '
+           f'{keys} or Super+Shift+Print stops it.\n{path}', recording=True)
+    if game_focused():
+        # The recording's lease hides that banner and a game hides the dock's pill: this is all that says it
+        # started (it shows in the recording's first seconds, which a game clip is usually trimmed of anyway).
+        indicate('recording')
+    print(path)
+
+
+# ------------------------------------------------------------------------------------------------ instant replay
+
+def read_replay_state():
+    try:
+        return replay.read_state(runtime())
+    except replay.ReplayError as error:
+        raise CaptureError(str(error)) from None
+
+
+def set_replay_state(changes, replace=False):
+    try:
+        return replay.update_state(runtime(), changes, replace=replace)
+    except (OSError, replay.ReplayError) as error:
+        raise CaptureError("Instant replay couldn't record its state.") from error
+
+
+def replays_folder():
+    base = USER_HOME / 'Videos'
+    ensure_directory(base)
+    folder = base / 'Replays'
+    ensure_directory(folder)
+    return folder
+
+
+class ReplayBusy(CaptureError):
+    """Another command is turning the replay on or off right now."""
+
+
+@contextmanager
+def replay_control():
+    """One change of the replay at a time (a key pressed twice while it starts)."""
+    fd = os.open(runtime() / 'replay-control.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ReplayBusy('Instant replay is already turning on or off.') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def replay_target(settings, monitors):
+    """(the screen to keep, a note): the focused one, or the chosen one while it is connected."""
+    focused = gsr.focused_monitor(monitors) or (monitors[0] if monitors else None)
+    if settings['monitor'] != 'focused':
+        chosen = gsr.find_monitor(monitors, settings['monitor'])
+        if chosen is not None:
+            return chosen, ''
+        if focused is not None:
+            return focused, settings['monitor'] + " isn't connected, so it keeps " + focused['name'] + ' instead.'
+    if focused is None:
+        raise CaptureError('No screen to record was found.')
+    return focused, ''
+
+
+def replay_line(state, settings=None):
+    """The status line of the replay menu."""
+    if state.get('active') is True:
+        seconds = state.get('seconds') if state.get('seconds') in replay.LENGTHS else 30
+        line = 'On · Last ' + duration(seconds) + ' of ' + str(state.get('target', ''))
+        if state.get('phase') == 'paused':
+            return line + ' · Paused while the screen is locked'
+        return line + ' · Alt+F10 saves'
+    return 'Off · Super+Alt+R turns it on'
+
+
+def wait_for_replay(token):
+    for _ in range(REPLAY_READY_POLLS):
+        state = read_replay_state()
+        if state.get('run_id') == token:
+            if state.get('phase') in ('buffering', 'paused'):
+                return state
+            if state.get('phase') == 'failed' or state.get('active') is False:
+                raise ReportedError(state.get('error') or "Instant replay couldn't start.")
+        if not replay_unit_state(token):
+            # It ended: perhaps a failure it wrote just after the read above.
+            state = read_replay_state()
+            if state.get('run_id') == token and (state.get('phase') == 'failed' or state.get('active') is False):
+                raise ReportedError(state.get('error') or "Instant replay couldn't start.")
+            break
+        time.sleep(0.2)
+    raise CaptureError("Instant replay didn't start in time.")
+
+
+def stop_replay_unit(expected_token=None):
+    """Stop the replay's unit; False when it was not running."""
+    if not replay_unit_state(expected_token):
+        return False
+    result = run(['/usr/bin/systemctl', '--user', 'stop', REPLAY_UNIT], timeout=40)
+    if result.returncode or replay_unit_state(expected_token):
+        raise CaptureError("Instant replay didn't stop cleanly. Check its service.")
+    return True
+
+
+def replay_on():
+    """Turn the buffer on. Besides its banner, it answers on the on-screen indicator, which shows over a
+    fullscreen game where banners don't (Super+Alt+R is pressed there)."""
+    try:
+        started = start_replay()
+    except ReplayBusy:
+        raise                                   # the other command's answer is the one that counts
+    except (CaptureError, OSError):
+        indicate('replay-start-failed')
+        raise
+    if started is None:
+        notify('Instant replay is already on.', kind='replay')
+        return
+    settings, monitor, note = started
+    indicate('replay-on-mic' if settings['audio'] == 'desktop_microphone' else 'replay-on', settings['seconds'])
+    notify('Keeping the last ' + duration(settings['seconds']) + ' of ' + monitor['name'] + ' in memory. '
+           'Alt+F10 saves it.' + (' ' + note if note else ''), kind='replay', summary='Instant replay on')
+
+
+def start_replay():
+    """Start the replay's unit and wait for its first buffering: (its settings, its screen, a note on the
+    screen chosen), or None when it was on already."""
+    with replay_control():
+        if replay_unit_state():
+            return None
+        usable, why = gsr.available(GSR, GSR_KMS)
+        if not usable:
+            raise CaptureError('Instant replay needs GPU Screen Recorder. ' + why)
+        settings = replay.load_settings(REPLAY_SETTINGS)
+        monitor, note = replay_target(settings, read_monitors())
+        replays_folder()
+        state_dir = runtime()
+        token = secrets.token_hex(16)
+        job = {'version': 1, 'run_id': token, 'target': monitor['name'], 'seconds': settings['seconds'],
+               'audio': settings['audio'], 'kbps': gsr.replay_kbps(monitor), 'started_at': time.time()}
+        try:
+            replay.write_run(state_dir, job)
+        except (OSError, replay.ReplayError) as error:
+            raise CaptureError("Instant replay couldn't record its state.") from error
+        set_replay_state(replay.starting_state(job, read_replay_state()), replace=True)
+        try:
+            result = run(['/usr/bin/systemd-run', '--user', '--quiet', '--collect', '--service-type=exec',
+                          '--unit=' + REPLAY_UNIT, '--description=' + REPLAY_DESCRIPTION,
+                          '--property=PartOf=graphical-session.target', '--property=After=graphical-session.target',
+                          '--property=KillSignal=SIGINT', '--property=TimeoutStopSec=30s',
+                          '--property=KillMode=mixed', '--property=UMask=0077',
+                          '--property=StandardInput=null',
+                          '--property=ExecStopPost=' + str(HELPER) + ' _replay-cleanup ' + token,
+                          '--', str(HELPER), '_replay-worker', token], timeout=15)
+            if result.returncode:
+                raise CaptureError("Instant replay couldn't start.")
+            wait_for_replay(token)
+        except (CaptureError, OSError, KeyboardInterrupt) as failure:
+            try:
+                stop_replay_unit(expected_token=token)
+            except CaptureError:
+                pass
+            if not isinstance(failure, ReportedError):
+                set_replay_state({'active': False, 'phase': 'failed', 'buffer_since': None,
+                                  'error': str(failure) if isinstance(failure, CaptureError) else None})
+            raise
+    return settings, monitor, note
+
+
+def replay_off(quiet=False):
+    """Turn the buffer off; it answers on the on-screen indicator too, unless `quiet` (a restart)."""
+    with replay_control():
+        stopped = stop_replay_unit()
+        if not stopped:
+            state = read_replay_state()
+            if state.get('active') is True:     # its worker is gone: the file is all that is left of it
+                set_replay_state({'active': False, 'phase': 'stopped', 'buffer_since': None,
+                                  'saving': False, 'worker_pid': None})
+    if not quiet:
+        indicate('replay-off')
+        notify('Instant replay is off.' if stopped else 'Instant replay was already off.', kind='replay')
+
+
+def replay_toggle():
+    if replay_unit_state():
+        replay_off()
+    else:
+        replay_on()
+
+
+def shell_pid():
+    """The desktop shell's pid: the instance whose config is exactly ~/.config/quickshell/shell.qml (by path,
+    Quickshell can answer with another config's instance)."""
+    result = subprocess.run([QUICKSHELL, 'list', '--all', '--json'], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=3, check=False)
+    listed = json.loads(result.stdout or '[]')
+    for item in listed if isinstance(listed, list) else []:
+        if (isinstance(item, dict) and type(item.get('pid')) is int
+                and os.path.realpath(str(item.get('config_path', ''))) == os.path.realpath(SHELL_CONFIG)):
+            return item['pid']
+    return None
+
+
+def indicate(kind, value=0):
+    """The shell's on-screen indicator above the dock (it shows over a fullscreen game, where banners don't)."""
+    try:
+        pid = shell_pid()
+        if pid is not None:
+            subprocess.run([QUICKSHELL, 'ipc', '--pid', str(pid), 'call', 'feedback', 'indicate', kind,
+                            str(int(value)), 'false'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def replay_save(seconds=None):
+    """Save the last `seconds` (all of the buffer when None) as replay-<stamp>-<8hex>.mp4 in ~/Videos/Replays.
+    Never opens the share sheet: it would take the focus from a game."""
+    try:
+        path, saved = save_from_buffer(seconds)
+    except CaptureError as error:
+        indicate('replay-off' if isinstance(error, ReplayOff) else 'replay-failed')
+        raise
+    indicate('replay', saved)
+    notify('Saved the last ' + duration(saved) + ': ' + str(path), kind='replay', summary='Replay saved')
+    print(path)
+
+
+class ReplayOff(CaptureError):
+    pass
+
+
+def save_from_buffer(seconds):
+    state_dir = runtime()
+    state = read_replay_state()
+    if state.get('active') is not True or not replay_unit_state():
+        raise ReplayOff('Instant replay is off. Super+Alt+R turns it on.')
+    try:
+        with replay.flocked(state_dir / replay.SAVE_LOCK, timeout=REPLAY_SAVE_LOCK_SECONDS):
+            state = read_replay_state()
+            if state.get('active') is not True:
+                raise ReplayOff('Instant replay is off. Super+Alt+R turns it on.')
+            if state.get('phase') == 'paused':
+                raise CaptureError('Instant replay is paused while the screen is locked.')
+            if state.get('phase') == 'stopping':
+                raise CaptureError('Instant replay is turning off.')
+            if state.get('phase') != 'buffering':
+                raise CaptureError('Instant replay is starting. Try again in a moment.')
+            since = state.get('buffer_since')
+            buffered = time.time() - since if type(since) in (int, float) else float('inf')
+            set_replay_state({'saving': True})
+            try:
+                ok, data = gsr.request(state_dir / replay.IPC_SOCKET, 'save-replay',
+                                       {'seconds': seconds} if seconds else None, timeout=REPLAY_SAVE_SECONDS)
+                if not ok:
+                    raise CaptureError("The replay couldn't be saved.")
+                path = replay.adopt_saved(data, replays_folder())
+            except (gsr.IpcError, replay.ReplayError, OSError) as error:
+                raise CaptureError("The replay couldn't be saved.") from error
+            finally:
+                set_replay_state({'saving': False})
+            length = state.get('seconds') if state.get('seconds') in replay.LENGTHS else 30
+            saved = max(1, round(min(seconds or length, buffered)))
+            set_replay_state({'last_saved': str(path), 'saved_at': time.time(), 'saved_seconds': saved})
+            return path, saved
+    except replay.Busy:
+        raise CaptureError('Instant replay is busy. Try again in a moment.') from None
+    except replay.ReplayError as error:            # its save lock is not a private file
+        raise CaptureError("The replay couldn't be saved.") from error
+
+
+def last_replay(state):
+    """The replay saved last, while it is still there."""
+    value = state.get('last_saved')
+    if not isinstance(value, str):
+        return None
+    path = Path(value)
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if (path.parent != USER_HOME / 'Videos/Replays' or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_size == 0):
+        return None
+    return path
+
+
+def open_folder(folder):
+    """Show a folder in the file manager (org.freedesktop.FileManager1, Thunar here), from this process."""
+    uri = 'file://' + quote(str(folder))
+    try:
+        result = subprocess.run([GDBUS, 'call', '--session', '--dest', 'org.freedesktop.FileManager1',
+                                 '--object-path', '/org/freedesktop/FileManager1',
+                                 '--method', 'org.freedesktop.FileManager1.ShowFolders', "['" + uri + "']", ''],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CaptureError("The replays folder couldn't be opened.") from error
+    if result.returncode:
+        raise CaptureError("The replays folder couldn't be opened.")
+
+
+def memory_note(seconds):
+    """What a buffer of that length keeps in memory at most (at the 1440p bitrate, with sound)."""
+    megabytes = (gsr.REPLAY_KBPS[1] + 160) * (seconds + 2) / 8 / 1024
+    rounded = int(round(megabytes / 10.0) * 10) if megabytes < 1000 else int(round(megabytes / 100.0) * 100)
+    return f'Up to {rounded} MB of memory'
+
+
+def replay_settings_menu(choice, settings):
+    """A setting's chooser; True when the setting changed."""
+    if choice == 'length':
+        selected = choose([duration(seconds) + ' · ' + memory_note(seconds) for seconds in replay.LENGTHS],
+                          'Length: ', glyph='timer', meta=' · ', current=replay.LENGTHS.index(settings['seconds']))
+        value = replay.LENGTHS[selected] if selected is not None else settings['seconds']
+        key = 'seconds'
+    elif choice == 'audio':
+        selected = choose([REPLAY_AUDIO_LABELS[audio] for audio in replay.AUDIO], 'Sound: ', glyph='volume-2',
+                          current=replay.AUDIO.index(settings['audio']))
+        value = replay.AUDIO[selected] if selected is not None else settings['audio']
+        key = 'audio'
+    else:
+        monitors = read_monitors()
+        names = [monitor['name'] for monitor in monitors]
+        labels = ['The focused screen · Chosen when replay turns on']
+        labels += [monitor['name'] + (' · ' + monitor['description'][:80] if monitor['description'] else '')
+                   for monitor in monitors]
+        current = 0 if settings['monitor'] == 'focused' else (names.index(settings['monitor']) + 1
+                                                              if settings['monitor'] in names else None)
+        selected = choose(labels, 'Screen: ', glyph='monitor', meta=' · ', current=current)
+        value = settings['monitor'] if selected is None else 'focused' if selected == 0 else names[selected - 1]
+        key = 'monitor'
+    if value == settings[key]:
+        return False
+    settings[key] = value
+    return True
+
+
+def replay_menu():
+    while True:
+        state = read_replay_state()
+        active = state.get('active') is True and replay_unit_state()
+        settings = replay.load_settings(REPLAY_SETTINGS)
+        rows = []
+        if active:
+            length = state.get('seconds') if state.get('seconds') in replay.LENGTHS else settings['seconds']
+            rows.append(('Save the last 30 s', 'save', ('save', 30)))
+            if length > 60:
+                rows.append(('Save the last minute', 'save', ('save', 60)))
+            if length > 30:
+                rows.append(('Save the whole buffer · ' + duration(length), 'save', ('save', None)))
+            rows.append(('Turn off instant replay', 'circle-stop', ('off',)))
+        else:
+            rows.append(('Turn on instant replay', 'rotate-ccw-clock', ('on',)))
+        rows.append(('Length · ' + duration(settings['seconds']), 'timer', ('length',)))
+        rows.append(('Sound · ' + REPLAY_AUDIO_LABELS[settings['audio']], 'volume-2', ('audio',)))
+        rows.append(('Screen · ' + ('The focused screen' if settings['monitor'] == 'focused' else settings['monitor']),
+                     'monitor', ('screen',)))
+        rows.append(('Open the replays folder', 'folder-open', ('folder',)))
+        last = last_replay(state)
+        if last is not None and installed(SHARE):
+            rows.append(('Share the last replay', 'share-2', ('share', last)))
+        choice = choose([row[0] for row in rows], 'Instant replay: ', icons=[row[1] for row in rows],
+                        glyph='rotate-ccw-clock', meta=' · ', message=replay_line(state if active else {}))
+        if choice is None:
+            return
+        action = rows[choice][2]
+        if action[0] == 'save':
+            replay_save(action[1])
+            return
+        if action[0] == 'on':
+            replay_on()
+            return
+        if action[0] == 'off':
+            replay_off()
+            return
+        if action[0] == 'folder':
+            open_folder(replays_folder())
+            return
+        if action[0] == 'share':
+            share(action[1], 'replay')
+            return
+        if replay_settings_menu(action[0], settings):
+            try:
+                ensure_directory(REPLAY_SETTINGS.parent)
+                replay.save_settings(REPLAY_SETTINGS, settings)
+            except (OSError, replay.ReplayError) as error:
+                raise CaptureError("Instant replay settings couldn't be saved.") from error
+            if active:
+                # The buffer starts again with the new setting (what it held so far goes).
+                replay_off(quiet=True)
+                replay_on()
+
+
+def replay_status():
+    state = read_replay_state()
+    running = replay_unit_state()
+    result = dict(state) if state else {'version': replay.STATE_VERSION, 'active': running,
+                                        'phase': 'buffering' if running else 'stopped'}
+    if result.get('active') is True and not running:
+        result.update(active=False, phase='failed', error='The instant replay service is no longer running.')
+    return result
+
+
+def replay_worker(token):
+    if not re.fullmatch(r'[a-f0-9]{32}', os.environ.get('INVOCATION_ID', '')):
+        raise CaptureError('Start instant replay through its service.')
+    state_dir = runtime()
+    try:
+        job = replay.read_run(state_dir, token)
+    except replay.ReplayError as error:
+        raise CaptureError(str(error)) from None
+    worker = replay.Worker(job, runtime=state_dir, folder=replays_folder(),
+                           notify=lambda message: notify(message, kind='replay'), gsr_binary=GSR, kms_server=GSR_KMS,
+                           lock_path=LOCK_FILE, socket2_path=replay.socket2_path())
+    return worker.run()
+
+
+def replay_cleanup(token):
+    """After the replay's unit: a worker that ended without saying so (killed, crashed) leaves an active
+    state behind; turn it off and say so."""
+    state = read_replay_state()
+    if state.get('run_id') != token:
+        return 0
+    if state.get('active') is True or state.get('phase') not in ('stopped', 'failed'):
+        set_replay_state({'active': False, 'phase': 'failed', 'buffer_since': None, 'saving': False,
+                          'paused_reason': None, 'worker_pid': None, 'error': 'Instant replay stopped unexpectedly.'})
+        notify('Instant replay turned off: it stopped unexpectedly.', kind='replay')
+        return 1
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------ command line
+
+INTERNAL = {'_record-worker': record_worker, '_record-cleanup': cleanup_recording,
+            '_replay-worker': replay_worker, '_replay-cleanup': replay_cleanup}
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] in INTERNAL:
+        try:
+            return INTERNAL[argv[0]](argv[1])
+        except (CaptureError, OSError, replay.ReplayError) as error:
+            print('Desktop capture worker: ' + (str(error) if isinstance(error, (CaptureError, replay.ReplayError))
+                                                else 'Private capture metadata unavailable.'), file=sys.stderr)
+            return 1
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('region', 'full', 'record-toggle', 'record-stop', 'record-status', 'menu',
+                                           'config', 'replay', 'share-last'))
+    parser.add_argument('verb', nargs='?', choices=REPLAY_VERBS, help='replay: on, off, toggle, save, menu or status')
+    parser.add_argument('--json', action='store_true')
+    parser.add_argument('--audio', choices=AUDIO_MODES)
+    parser.add_argument('--system-source')
+    parser.add_argument('--microphone-source')
+    parser.add_argument('--engine', choices=ENGINES)
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument('--screen', dest='mode', action='store_const', const='screen', help='record-toggle: the focused screen')
+    target.add_argument('--region', dest='mode', action='store_const', const='region', help='record-toggle: a region (default)')
+    parser.add_argument('--seconds', type=int, help='replay save: the last N seconds (default: the whole buffer)')
+    args = parser.parse_args(argv)
+    kind = ('replay' if args.action == 'replay' else 'recording' if args.action.startswith('record-')
+            else 'screenshot' if args.action in ('region', 'full') else 'capture')
+    try:
+        if args.action != 'config' and any(value is not None for value in (args.audio, args.system_source,
+                                                                            args.microphone_source, args.engine)):
+            raise CaptureError('Audio and recorder options belong to the config command.')
+        if args.action == 'replay' and args.verb is None:
+            raise CaptureError('Choose what instant replay should do: on, off, toggle, save, menu or status.')
+        if args.action != 'replay' and args.verb is not None:
+            raise CaptureError('Only replay takes on, off, toggle, save, menu or status.')
+        if args.mode is not None and args.action != 'record-toggle':
+            raise CaptureError('--screen and --region belong to record-toggle.')
+        if args.seconds is not None and not (args.action == 'replay' and args.verb == 'save' and 1 <= args.seconds <= 86400):
+            raise CaptureError('--seconds belongs to replay save: a whole number of seconds from 1.')
+        if args.action in {'region', 'full'}:
+            screenshot(args.action)
+        elif args.action == 'record-status':
+            value = status_json()
+            print(json.dumps(value) if args.json else ('Recording' if value['recording'] else 'Not recording'))
+        elif args.action == 'menu':
+            capture_menu()
+        elif args.action == 'share-last':
+            share_last()
+        elif args.action == 'config':
+            changed = any(value is not None for value in (args.audio, args.system_source, args.microphone_source, args.engine))
+            if changed:
+                config = load_config()
+                for key in ('audio', 'system_source', 'microphone_source', 'engine'):
+                    if getattr(args, key) is not None:
+                        config[key] = getattr(args, key)
+                save_config(config)
+            if args.json:
+                print(json.dumps(load_config()))
+            elif not changed:
+                config_menu()
+        elif args.action == 'replay':
+            if args.verb == 'status':
+                value = replay_status()
+                print(json.dumps(value) if args.json else ('Instant replay on' if value.get('active') else 'Instant replay off'))
+            else:
+                {'on': replay_on, 'off': replay_off, 'toggle': replay_toggle, 'menu': replay_menu,
+                 'save': lambda: replay_save(args.seconds)}[args.verb]()
+        else:
+            status = None
+            with record_lock():
+                if args.action == 'record-stop' or recording_state():
+                    status = stop_recording()
+                else:
+                    try:
+                        start_recording(args.mode or 'region')
+                    except (CaptureError, OSError):
+                        # Its key may be pressed over a fullscreen game, where the banner doesn't show.
+                        indicate('recording-failed')
+                        raise
+            after_stop(status)
+        return 0
+    except (CaptureError, OSError) as error:
+        message = str(error) if isinstance(error, CaptureError) else 'A capture path could not be opened safely.'
+        print('Desktop capture: ' + message, file=sys.stderr)
+        if not isinstance(error, ReportedError):
+            notify(message, kind=kind)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

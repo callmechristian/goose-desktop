@@ -1,0 +1,34 @@
+#!/usr/bin/python3 -I
+"""desktop-commands for the resident launcher's offscreen check (GOOSE_LAUNCHER_COMMANDS points
+here): `entries <mode> [--unless DIGEST]` prints $FAKE_LAUNCHER_LISTS/<mode>.json as it is, or
+{"mode", "digest", "unchanged": true} when that file's own "digest" is DIGEST; every call, that one
+included, appends its argv as one JSON line to $FAKE_LAUNCHER_LOG. Nothing else runs."""
+import json
+import os
+import sys
+
+
+def main(argv):
+    log = os.environ.get('FAKE_LAUNCHER_LOG')
+    if log:
+        with open(log, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps(argv) + '\n')
+    if len(argv) in (2, 4) and argv[0] == 'entries' and (len(argv) == 2 or argv[2] == '--unless'):
+        lists = os.environ.get('FAKE_LAUNCHER_LISTS', '')
+        try:
+            with open(os.path.join(lists, os.path.basename(argv[1]) + '.json'), encoding='utf-8') as handle:
+                text = handle.read()
+        except OSError:
+            return 1
+        try:
+            digest = json.loads(text).get('digest')
+        except (ValueError, AttributeError):
+            digest = None
+        if len(argv) == 4 and digest and argv[3] == digest:
+            text = json.dumps({'mode': argv[1], 'digest': digest, 'unchanged': True})
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

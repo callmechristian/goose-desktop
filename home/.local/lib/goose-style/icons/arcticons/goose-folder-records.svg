@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <!-- goose-folder-records adapted from Arcticons folder_book, CC BY-SA 4.0.
+       Original: https://github.com/Arcticons-Team/Arcticons/blob/8866512cc4edbc2650a6478c6264d88db778fe8d/icons/black/folder_book.svg
+       License: https://creativecommons.org/licenses/by-sa/4.0/
+       Changes: scaled from 48 to 24 units, recolored, stroke adjusted to 2 displayed units. -->
+  <path d="m4.5,11.5c0-1.6569,1.3431-3,3-3h8.7181c.8337,0,1.6465.2605,2.325.7451l4.9138,3.5099c.6784.4846,1.4913.7451,2.325.7451h14.7181c1.6569,0,3,1.3431,3,3v20c0,1.6569-1.3431,3-3,3H7.5c-1.6569,0-3-1.3431-3-3V11.5Z" transform="scale(0.5)" stroke-width="4" />
+  <rect x="18" y="18.0497" width="12" height="16" rx="1" ry="1" transform="scale(0.5)" stroke-width="4" />
+  <line x1="21" y1="34.0497" x2="21" y2="18.0497" transform="scale(0.5)" stroke-width="4" />
+</svg>

@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/goose/ascii">
+    <file>build/atlas.vert.qsb</file>
+    <file>build/atlas.frag.qsb</file>
+  </qresource>
+</RCC>

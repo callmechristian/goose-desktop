@@ -1,0 +1,466 @@
+#!/usr/bin/python3 -I
+"""Start the wallpaper unless it already runs.
+
+    desktop-background-start             start it unless it runs (never a second one; exit 0 either way)
+    desktop-background-start --replace   stop the running wallpaper and its helper processes, then start it
+    desktop-background-start --status    print the running wallpaper's pids (read-only); exit 1 when none
+    desktop-background-start --here ...  start Quickshell in this very process (debugging from a terminal)
+
+Hyprland's autostart runs `uwsm app -- ~/.local/bin/desktop-background-start`: the wallpaper gets
+a session unit of its own and this script becomes Quickshell (exec, same pid). Run from anywhere
+else (a terminal, an agent's shell, `uwsm app` in a terminal), Quickshell would stay that caller's
+child: the command would never return, and ending it or closing the terminal would take the
+wallpaper with it. So unless Hyprland or the systemd user manager started it (or --here), this
+script asks Hyprland to run that same `uwsm app -- ... --here` line (hl.dsp.exec_cmd), waits for
+the new wallpaper and prints `replaced pid A with pid B` (or `started pid B`). Its messages also
+go to $XDG_RUNTIME_DIR/xhr1s-backgrounds-start.log, since a start Hyprland ran has no terminal.
+
+The wallpaper is Quickshell running ~/.config/xhr1s-backgrounds/qml/shell.qml, found by that exact
+file (symlinks resolved): `quickshell list --all --json` entries with that config_path, this user's
+Quickshell processes whose -p/--path or QS_CONFIG_PATH selects it, and the process this script last
+turned into Quickshell (its pid and start time are recorded in the start lock, so it counts from
+the moment of exec, before its command line is readable). Never through Quickshell's own --path
+lookup or --no-duplicate: their index can file one config's instances under another's, so nothing
+else (the desktop shell, the picker, the agent UI) is mistaken for the wallpaper. Starts take
+turns on that lock in $XDG_RUNTIME_DIR, so two never both launch one. A Quickshell binary replaced
+by an upgrade (/proc/PID/exe reads `... (deleted)`) still counts.
+
+--replace stops only a confirmed wallpaper: the same process as found (start time), and its command
+line names the config, or it holds the lock file of the instance `quickshell list` names for the
+config (Quickshell's crash handler relaunches an instance as a bare `quickshell`), or it is the
+process this script started. It is frozen (SIGSTOP) while its helper processes (the motion runtime,
+the cursor helper) are collected, then killed (SIGKILL: Quickshell's graceful exit can crash in Qt's
+shortcut teardown, and its crash handler would relaunch it); the helpers get SIGTERM and, a second
+later, SIGKILL if they still run. Nothing else is signalled. QML_IMPORT_PATH gets
+~/.config/xhr1s-backgrounds/native first, for the Goose.Ascii and Goose.Gif plugins.
+"""
+import argparse
+import collections
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+ROOT = HOME / '.config/xhr1s-backgrounds'
+CONFIG = ROOT / 'qml/shell.qml'
+NATIVE = ROOT / 'native'
+QUICKSHELL = shutil.which('quickshell') or '/usr/bin/quickshell'
+SCRIPT = os.path.abspath(__file__)
+SUBCOMMANDS = {'log', 'list', 'kill', 'ipc', 'msg'}
+VALUE_OPTIONS = {'-p', '--path', '-c', '--config', '-m', '--manifest', '--log-rules', '--debug'}
+EXECUTABLES = ('quickshell', 'qs')
+SESSION_PARENTS = ('hyprland', 'systemd')   # parents that leave Quickshell nothing to hang up
+LOCK_WAIT = 15            # seconds a start waits for another start to finish
+GONE_WAIT = 5             # seconds --replace waits for the old wallpaper to exit
+HELPER_WAIT = 1           # seconds its helper processes get to exit on SIGTERM
+HANDOFF_WAIT = 30         # seconds a hand-off waits for Hyprland's start to show the new wallpaper
+INSTANCE_ID = re.compile(r'[A-Za-z0-9]+')
+
+# A /proc entry of one of this user's Quickshell processes.
+Process = collections.namedtuple('Process', 'argv environ cwd start')
+# A running wallpaper: its start time and the `quickshell list` instance id ('' when not listed).
+Found = collections.namedtuple('Found', 'start instance')
+
+
+def selected_config(argv, environ, cwd):
+    """The config file a Quickshell command line runs (realpath), or None when it runs a named
+    or the default config, or is a subcommand (list, ipc, kill, ...) rather than an instance."""
+    path, index = None, 1
+    while index < len(argv):
+        token = argv[index]
+        if token in VALUE_OPTIONS:
+            if token in ('-p', '--path') and index + 1 < len(argv):
+                path = argv[index + 1]
+            index += 2
+            continue
+        if token.startswith('--path='):
+            path = token.split('=', 1)[1]
+        elif token.startswith('-p') and not token.startswith('--') and len(token) > 2:
+            path = token[2:]
+        elif not token.startswith('-') and token in SUBCOMMANDS:
+            return None
+        index += 1
+    if path is None:
+        path = environ.get('QS_CONFIG_PATH') or None
+    if not path:
+        return None
+    resolved = Path(path) if os.path.isabs(path) else Path(cwd) / path
+    if resolved.is_dir():
+        resolved = resolved / 'shell.qml'
+    return os.path.realpath(resolved)
+
+
+def program(pid, proc='/proc'):
+    """The file name a process runs (its exe link), also after an upgrade replaced the binary
+    (the link then reads `/usr/bin/quickshell (deleted)`). Raises OSError (zombies, other users)."""
+    target = os.readlink(Path(proc) / str(pid) / 'exe')
+    return os.path.basename(target[:-len(' (deleted)')] if target.endswith(' (deleted)') else target)
+
+
+def stat_fields(pid, proc='/proc'):
+    """The fields of /proc/PID/stat after the command name: [state, ppid, ...]; field 19 is the
+    start time."""
+    return (Path(proc) / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+
+
+def start_time(pid, proc='/proc'):
+    """The start time of a live process (not a zombie), as text, else None."""
+    try:
+        fields = stat_fields(pid, proc)
+        return fields[19] if fields[0] != 'Z' else None
+    except (OSError, IndexError):
+        return None
+
+
+def read_process(pid, proc='/proc'):
+    """A Process for one of this user's Quickshell processes, else None."""
+    base = Path(proc) / str(pid)
+    try:
+        if base.stat().st_uid != os.getuid():
+            return None
+        if program(pid, proc) not in EXECUTABLES:
+            return None
+        argv = [part.decode(errors='replace') for part in (base / 'cmdline').read_bytes().split(b'\0') if part]
+        environ = dict(entry.decode(errors='replace').split('=', 1)
+                       for entry in (base / 'environ').read_bytes().split(b'\0') if b'=' in entry)
+        cwd = os.readlink(base / 'cwd')
+        start = stat_fields(pid, proc)[19]
+    except (OSError, ValueError, IndexError):
+        return None
+    return Process(argv, environ, cwd, start)
+
+
+def listed_instances(wanted):
+    """{pid: instance id} that `quickshell list --all --json` reports for exactly `wanted`
+    (None if it can't say)."""
+    try:
+        result = subprocess.run([QUICKSHELL, 'list', '--all', '--json'], capture_output=True, text=True,
+                                timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = result.stdout.strip()
+    if result.returncode != 0:
+        return None
+    if not text.startswith('['):
+        return {}                             # "No running instances"
+    try:
+        instances = json.loads(text)
+    except ValueError:
+        return None
+    return {item['pid']: item['id'] if isinstance(item.get('id'), str) else ''
+            for item in instances
+            if isinstance(item, dict) and type(item.get('pid')) is int and item['pid'] > 1
+            and isinstance(item.get('config_path'), str) and os.path.isabs(item['config_path'])
+            and os.path.realpath(item['config_path']) == wanted}
+
+
+def runtime_file(name):
+    runtime = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    if not os.path.isdir(runtime):
+        runtime = str(HOME / '.cache')
+    return os.path.join(runtime, name)
+
+
+def lock_path():
+    return runtime_file('xhr1s-backgrounds-start.lock')
+
+
+def log_path():
+    return runtime_file('xhr1s-backgrounds-start.log')
+
+
+def say(message, error=False):
+    """Print a message and keep it in $XDG_RUNTIME_DIR/xhr1s-backgrounds-start.log: a start that
+    Hyprland ran has no terminal (its output goes to /dev/null)."""
+    print(f'desktop-background-start: {message}', file=sys.stderr if error else sys.stdout, flush=True)
+    try:
+        path = Path(log_path())
+        mode = 'w' if path.exists() and path.stat().st_size > 256 * 1024 else 'a'
+        with path.open(mode) as stream:
+            stream.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {message}\n")
+    except OSError:
+        pass
+
+
+def launch_record():
+    """(pid, start time) of the process this script last turned into the wallpaper, or None."""
+    try:
+        pid, start = Path(lock_path()).read_text().split()[:2]
+        return int(pid), start
+    except (OSError, ValueError):
+        return None
+
+
+def wallpapers(proc='/proc', listed=None, record=None):
+    """{pid: Found} of every running wallpaper instance. `listed` ({pid: instance id}) and
+    `record` ((pid, start)) default to `quickshell list` and the start lock's record."""
+    wanted = os.path.realpath(CONFIG)
+    found = {}
+    instances = listed if listed is not None else (listed_instances(wanted) or {})
+    for pid, instance in instances.items():
+        info = read_process(pid, proc)
+        if info:
+            found[pid] = Found(info.start, instance)
+    record = launch_record() if record is None else record
+    if record and record[0] not in found:
+        info = read_process(record[0], proc)
+        if info and info.start == record[1]:
+            found[record[0]] = Found(info.start, '')
+    for entry in Path(proc).iterdir():
+        if not entry.name.isdigit() or int(entry.name) in found or int(entry.name) == os.getpid():
+            continue
+        info = read_process(int(entry.name), proc)
+        if info and selected_config(info.argv, info.environ, info.cwd) == wanted:
+            found[int(entry.name)] = Found(info.start, '')
+    return found
+
+
+def holds_instance_lock(pid, instance, proc='/proc'):
+    """Does `pid` hold Quickshell instance `instance`'s lock file open? Only that instance's own
+    process does: Quickshell opens it close-on-exec, so its children never inherit it."""
+    if not instance or not INSTANCE_ID.fullmatch(instance):
+        return False
+    suffix = f'/quickshell/by-id/{instance}/instance.lock'
+    try:
+        descriptors = list((Path(proc) / str(pid) / 'fd').iterdir())
+    except OSError:
+        return False
+    for descriptor in descriptors:
+        try:
+            if os.readlink(descriptor).endswith(suffix):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def confirmation(pid, info, found, record, proc='/proc'):
+    """Why `pid` (/proc entry `info`, found as `found`) is certainly the wallpaper, or None."""
+    if selected_config(info.argv, info.environ, info.cwd) == os.path.realpath(CONFIG):
+        return 'its command line'
+    if holds_instance_lock(pid, found.instance, proc):
+        return 'its instance lock'
+    if record is not None and tuple(record) == (pid, info.start):
+        return 'this script started it'
+    return None
+
+
+def descendants(root, proc='/proc'):
+    """[(pid, start time)] of this user's live processes below `root` (children, grandchildren)."""
+    children = {}
+    for entry in Path(proc).iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            fields = stat_fields(entry.name, proc)
+            if fields[0] != 'Z':
+                children.setdefault(int(fields[1]), []).append((int(entry.name), fields[19]))
+        except (OSError, IndexError, ValueError):
+            continue
+    found, queue = [], [root]
+    while queue:
+        for child in children.get(queue.pop(), []):
+            if child not in found:
+                found.append(child)
+                queue.append(child[0])
+    return found
+
+
+def signal_same(pid, start, number, proc='/proc'):
+    """Send signal `number` to `pid` only while it is still the process that started at `start`."""
+    if start_time(pid, proc) != start:
+        return False
+    try:
+        os.kill(pid, number)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def stop(running, proc='/proc'):
+    """Stop the confirmed wallpapers among `running` ({pid: Found}) and their helper processes;
+    True when every pid of `running` is gone. A pid is re-read first (gone, or another process now:
+    skipped) and must be confirmed (see confirmation()); `quickshell list` alone is enough not to
+    start a duplicate, never enough to kill. An unconfirmed one is left alone and makes this
+    return False at once."""
+    record = launch_record()
+    helpers, unconfirmed = [], []
+    for pid, found in sorted(running.items()):
+        info = read_process(pid, proc)
+        if not info or info.start != found.start:
+            continue
+        if not confirmation(pid, info, found, record, proc):
+            unconfirmed.append(pid)
+            continue
+        if not signal_same(pid, found.start, signal.SIGSTOP, proc):   # it starts no helper while they are collected
+            continue
+        helpers += descendants(pid, proc)
+        try:
+            os.kill(pid, signal.SIGKILL)           # a stopped process still takes SIGKILL
+        except ProcessLookupError:
+            pass
+    for pid, start in helpers:
+        signal_same(pid, start, signal.SIGTERM, proc)
+    deadline = time.monotonic() + HELPER_WAIT
+    while helpers and time.monotonic() < deadline:
+        time.sleep(0.05)
+        helpers = [(pid, start) for pid, start in helpers if start_time(pid, proc) == start]
+    for pid, start in helpers:
+        signal_same(pid, start, signal.SIGKILL, proc)
+    if unconfirmed:
+        say(f"pid {', '.join(map(str, unconfirmed))} is listed for the wallpaper's config, but neither its "
+            'command line nor its instance lock confirms it; not touching it and not starting another '
+            '(stop it yourself, then run this again)', error=True)
+        return False
+
+    def gone(pid, found):
+        info = read_process(pid, proc)                 # once: it can exit between two reads
+        return info is None or info.start != found.start
+    deadline = time.monotonic() + GONE_WAIT
+    while True:
+        if all(gone(pid, found) for pid, found in running.items()):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def lock():
+    """Hold the start lock (non-inheritable: it is released when exec replaces this process)."""
+    descriptor = os.open(lock_path(), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                say('another start is still running; not starting', error=True)
+                raise SystemExit(1) from None
+            time.sleep(0.1)
+
+
+def record_launch(descriptor):
+    """Write this process's pid and start time into the held lock before exec: from the moment
+    exec releases the lock, the next start counts this process as the wallpaper, also while its
+    command line is still empty."""
+    os.ftruncate(descriptor, 0)
+    os.pwrite(descriptor, f'{os.getpid()} {start_time(os.getpid())}\n'.encode(), 0)
+
+
+def started_by_session():
+    """Did Hyprland or the systemd user manager start this process? Then Quickshell may take it
+    over: nothing waits for it and no terminal can hang it up. Unknown counts as yes."""
+    try:
+        return os.getppid() == 1 or program(os.getppid()).lower() in SESSION_PARENTS
+    except OSError:
+        return True
+
+
+def lua_string(text):
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ') + '"'
+
+
+def hand_off(replace):
+    """Have Hyprland start this script in a unit of its own (as its autostart does), wait for
+    the wallpaper that start leaves running and report it."""
+    before = wallpapers()
+    if before and not replace:
+        print(f"desktop-background-start: the wallpaper already runs (pid {', '.join(map(str, sorted(before)))})")
+        return 0
+    try:
+        logged = os.path.getsize(log_path())
+    except OSError:
+        logged = 0
+    command = f'uwsm app -- {shlex.quote(SCRIPT)} --here' + (' --replace' if replace else '')
+    lua = (f'local r = hl.dispatch(hl.dsp.exec_cmd({lua_string(command)})); '
+           'assert(type(r) == "table" and r.ok == true, "Hyprland did not start it")')
+    try:
+        result = subprocess.run([shutil.which('hyprctl') or 'hyprctl', 'eval', lua], capture_output=True,
+                                text=True, timeout=10, stdin=subprocess.DEVNULL)
+        accepted, answer = result.returncode == 0 and result.stdout.strip() == 'ok', result.stdout + result.stderr
+    except (OSError, subprocess.SubprocessError) as error:
+        accepted, answer = False, str(error)
+    if not accepted:
+        say(f'Hyprland did not start it: {answer.strip()}', error=True)
+        return 1
+    deadline = time.monotonic() + HANDOFF_WAIT
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        now = wallpapers()
+        new = sorted(pid for pid, found in now.items() if before.get(pid, Found(None, '')).start != found.start)
+        old = sorted(pid for pid, found in before.items() if pid in now and now[pid].start == found.start)
+        if new and not old:
+            replaced = f"replaced pid {', '.join(map(str, sorted(before)))} with" if before else 'started'
+            print(f"desktop-background-start: {replaced} pid {', '.join(map(str, new))} (through Hyprland)")
+            return 0
+    try:
+        with open(log_path(), 'rb') as stream:
+            stream.seek(logged if logged <= os.path.getsize(log_path()) else 0)
+            since = stream.read().decode(errors='replace').strip()
+    except OSError:
+        since = ''
+    print(f'desktop-background-start: no new wallpaper after {HANDOFF_WAIT} s'
+          + (f'; the start Hyprland ran said:\n{since}' if since else f'; nothing in {log_path()}'), file=sys.stderr)
+    return 1
+
+
+def environment():
+    env = dict(os.environ)
+    paths = [str(NATIVE)] + [p for p in env.get('QML_IMPORT_PATH', '').split(os.pathsep) if p and p != str(NATIVE)]
+    env['QML_IMPORT_PATH'] = os.pathsep.join(paths)
+    return env
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--replace', action='store_true', help='stop the running wallpaper, then start it')
+    action.add_argument('--status', action='store_true', help='print the running wallpaper pids')
+    parser.add_argument('--here', action='store_true',
+                        help='start Quickshell in this process, never through Hyprland')
+    args = parser.parse_args(argv)
+
+    if args.status:
+        running = wallpapers()
+        print(json.dumps({'config': str(CONFIG), 'pids': sorted(running)}))
+        return 0 if running else 1
+    if not CONFIG.is_file():
+        say(f'{CONFIG} is missing; not starting', error=True)
+        return 1
+    if not args.here and not started_by_session() and os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') \
+            and shutil.which('hyprctl'):
+        return hand_off(args.replace)
+    held = lock()
+    running = wallpapers()
+    if running and not args.replace:
+        say(f"the wallpaper already runs (pid {', '.join(map(str, sorted(running)))})")
+        os.close(held)
+        return 0
+    if running and not stop(running):
+        say('the old wallpaper did not exit; not starting another', error=True)
+        os.close(held)
+        return 1
+    if not (NATIVE / 'Goose/Ascii/qmldir').is_file():
+        say(f'no plugins under {NATIVE}; ASCII and GIF scenes will show their posters', error=True)
+    record_launch(held)
+    replaced = f"replaced pid {', '.join(map(str, sorted(running)))} with" if running else 'started'
+    say(f'{replaced} pid {os.getpid()}')
+    # exec keeps this pid (the session unit's process) and closes the lock with the old image;
+    # the record written above makes the next start count this process as the wallpaper.
+    os.execve(QUICKSHELL, [QUICKSHELL, '-p', str(CONFIG)], environment())
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

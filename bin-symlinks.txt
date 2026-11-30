@@ -1,0 +1,5 @@
+blender -> /home/xhr1s/.local/opt/blender-5.2.2-linux-x64/blender
+claude -> /home/xhr1s/.local/share/claude/versions/2.1.284
+goose-deploy -> /home/xhr1s/src/goose-desktop/deploy.py
+goose-maintenance -> /home/xhr1s/goose-agent/maintenance_cli.py
+vercel -> /home/xhr1s/.local/lib/vercel-cli/node_modules/.bin/vercel

@@ -1,0 +1,2637 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "id": "help.hotkeys",
+      "category": "Help",
+      "title": "Show keyboard shortcuts",
+      "keys": [
+        "Super+/"
+      ],
+      "keywords": [
+        "hotkeys",
+        "shortcuts",
+        "cheat",
+        "sheet",
+        "keybindings",
+        "help"
+      ],
+      "action": "keys"
+    },
+    {
+      "id": "help.commands",
+      "category": "Help",
+      "title": "Search apps, files and desktop actions",
+      "keys": [
+        "Super+Space"
+      ],
+      "keywords": [
+        "launcher",
+        "menu",
+        "palette",
+        "command",
+        "run"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-commands",
+        "--notify-errors",
+        "menu"
+      ]
+    },
+    {
+      "id": "mouse.release",
+      "category": "Desktop",
+      "title": "Release game mouse without hiding the game",
+      "keys": [
+        "Super+Escape"
+      ],
+      "keywords": [
+        "unlock",
+        "mouse",
+        "cursor",
+        "game",
+        "free",
+        "mouse",
+        "escape"
+      ],
+      "action": "mouse.release"
+    },
+    {
+      "id": "mouse.desktop",
+      "category": "Desktop",
+      "title": "Show free desktop on this screen / return",
+      "keys": [
+        "Super+Shift+Escape"
+      ],
+      "keywords": [
+        "desktop",
+        "show",
+        "desktop",
+        "clear",
+        "screen",
+        "hide",
+        "windows"
+      ],
+      "action": "mouse.desktop"
+    },
+    {
+      "id": "messages.quick-reply",
+      "category": "Desktop",
+      "title": "Quick reply to messages",
+      "keys": [
+        "Super+."
+      ],
+      "keywords": [
+        "reply",
+        "answer",
+        "message",
+        "chat",
+        "respond"
+      ]
+    },
+    {
+      "id": "apps.launcher",
+      "category": "Applications",
+      "title": "Open app launcher",
+      "keys": [
+        "Super+D",
+        "Super+R"
+      ],
+      "keywords": [
+        "start",
+        "menu",
+        "run",
+        "program",
+        "apps",
+        "applications"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-commands",
+        "--notify-errors",
+        "apps"
+      ]
+    },
+    {
+      "id": "apps.terminal",
+      "category": "Applications",
+      "title": "Open terminal",
+      "keys": [
+        "Super+Return"
+      ],
+      "keywords": [
+        "console",
+        "shell",
+        "command",
+        "line",
+        "cli",
+        "bash"
+      ],
+      "argv": [
+        "/usr/bin/foot"
+      ]
+    },
+    {
+      "id": "apps.files",
+      "category": "Applications",
+      "title": "Open file manager",
+      "keys": [
+        "Super+E"
+      ],
+      "keywords": [
+        "folders",
+        "explorer",
+        "thunar",
+        "documents",
+        "downloads"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/thunar"
+      ]
+    },
+    {
+      "id": "apps.browser",
+      "category": "Applications",
+      "title": "Open Zen web browser",
+      "keys": [
+        "Super+B"
+      ],
+      "keywords": [
+        "internet",
+        "web",
+        "firefox",
+        "website",
+        "surf"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/zen"
+      ]
+    },
+    {
+      "id": "search.quick",
+      "category": "Files",
+      "title": "Find files by name",
+      "keys": [
+        "Super+Shift+F"
+      ],
+      "keywords": [
+        "search",
+        "find",
+        "file",
+        "filename",
+        "locate"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-file-search",
+        "--notify-errors",
+        "menu"
+      ]
+    },
+    {
+      "id": "search.full",
+      "category": "Files",
+      "title": "Open FSearch file search window",
+      "keys": [
+        "Super+Ctrl+F"
+      ],
+      "keywords": [
+        "search",
+        "find",
+        "file",
+        "locate",
+        "everything",
+        "fsearch"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-file-search-window"
+      ]
+    },
+    {
+      "id": "settings.menu",
+      "category": "Settings",
+      "title": "Open desktop settings",
+      "keys": [
+        "Super+,"
+      ],
+      "keywords": [
+        "preferences",
+        "options",
+        "configure",
+        "control",
+        "panel"
+      ],
+      "argv": [
+        "/home/xhr1s/.config/hypr/desktop-menu"
+      ]
+    },
+    {
+      "id": "settings.background",
+      "category": "Settings",
+      "title": "Choose wallpaper and animated backgrounds",
+      "keys": [],
+      "keywords": [
+        "wallpaper",
+        "background",
+        "theme",
+        "live",
+        "wallpaper",
+        "animated",
+        "desktop",
+        "picture"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-background",
+        "menu"
+      ]
+    },
+    {
+      "id": "settings.audio",
+      "category": "Settings",
+      "title": "Audio volume and sound devices",
+      "keys": [],
+      "keywords": [
+        "sound",
+        "volume",
+        "speakers",
+        "headphones",
+        "microphone",
+        "output",
+        "input"
+      ],
+      "argv": [
+        "/usr/bin/pavucontrol"
+      ]
+    },
+    {
+      "id": "settings.network",
+      "category": "Settings",
+      "title": "Network and Wi-Fi connections",
+      "keys": [],
+      "keywords": [
+        "wifi",
+        "wi-fi",
+        "internet",
+        "ethernet",
+        "vpn",
+        "connection",
+        "online"
+      ],
+      "argv": [
+        "/usr/bin/foot",
+        "-e",
+        "/usr/bin/nmtui"
+      ]
+    },
+    {
+      "id": "settings.display",
+      "category": "Settings",
+      "title": "Show display and monitor information",
+      "keys": [],
+      "keywords": [
+        "screen",
+        "monitor",
+        "resolution",
+        "refresh",
+        "rate",
+        "scale",
+        "hdmi"
+      ],
+      "argv": [
+        "/usr/bin/foot",
+        "--hold",
+        "-e",
+        "/usr/bin/hyprctl",
+        "monitors",
+        "all"
+      ]
+    },
+    {
+      "id": "admin.workspace",
+      "category": "System",
+      "title": "Open agent workspace",
+      "keys": [
+        "Super+A"
+      ],
+      "keywords": [
+        "agent",
+        "admin",
+        "goose",
+        "assistant",
+        "terminal"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-agent",
+        "show"
+      ]
+    },
+    {
+      "id": "workspaces.choose",
+      "category": "Workspaces",
+      "title": "Choose a workspace",
+      "keys": [
+        "Super+W"
+      ],
+      "keywords": [
+        "desktops",
+        "virtual",
+        "desktops",
+        "switch",
+        "go"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-workspaces",
+        "--notify-errors",
+        "choose"
+      ]
+    },
+    {
+      "id": "workspaces.rename",
+      "category": "Workspaces",
+      "title": "Rename current workspace",
+      "keys": [
+        "Super+Shift+W"
+      ],
+      "keywords": [
+        "name",
+        "label",
+        "desktop"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-workspaces",
+        "--notify-errors",
+        "rename"
+      ]
+    },
+    {
+      "id": "workspaces.clear",
+      "category": "Workspaces",
+      "title": "Clear current workspace name",
+      "keys": [],
+      "keywords": [
+        "remove",
+        "name",
+        "label",
+        "desktop"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-workspaces",
+        "--notify-errors",
+        "clear"
+      ]
+    },
+    {
+      "id": "workspaces.swap",
+      "category": "Workspaces",
+      "title": "Swap workspace numbers",
+      "keys": [
+        "Super+Ctrl+W"
+      ],
+      "keywords": [
+        "exchange",
+        "reorder",
+        "desktops"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-workspaces",
+        "--notify-errors",
+        "swap"
+      ]
+    },
+    {
+      "id": "layouts.saved",
+      "category": "Windows",
+      "title": "Save, preview or restore a window layout",
+      "keys": [],
+      "keywords": [
+        "arrange",
+        "windows",
+        "layout",
+        "save",
+        "restore",
+        "preset"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-layouts",
+        "--notify-errors",
+        "menu"
+      ]
+    },
+    {
+      "id": "layouts.menu",
+      "category": "Windows",
+      "title": "Open window placement menu",
+      "keys": [
+        "Super+Z"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "arrange",
+        "windows",
+        "position"
+      ]
+    },
+    {
+      "id": "window.close",
+      "category": "Windows",
+      "title": "Close focused window",
+      "keys": [
+        "Super+Q"
+      ],
+      "keywords": [
+        "quit",
+        "kill",
+        "exit",
+        "shut",
+        "app",
+        "window"
+      ],
+      "action": "window.close"
+    },
+    {
+      "id": "window.float",
+      "category": "Windows",
+      "title": "Toggle floating or tiled window",
+      "keys": [
+        "Super+V"
+      ],
+      "keywords": [
+        "floating",
+        "tiled",
+        "pop",
+        "out"
+      ],
+      "action": "window.float"
+    },
+    {
+      "id": "window.fullscreen",
+      "category": "Windows",
+      "title": "Toggle fullscreen window",
+      "keys": [
+        "Super+F"
+      ],
+      "keywords": [
+        "full",
+        "screen",
+        "maximize",
+        "cinema"
+      ],
+      "action": "window.fullscreen"
+    },
+    {
+      "id": "window.maximize",
+      "category": "Windows",
+      "title": "Toggle maximized window",
+      "keys": [
+        "Super+M"
+      ],
+      "keywords": [
+        "maximise",
+        "fill",
+        "screen",
+        "bigger"
+      ],
+      "action": "window.maximize"
+    },
+    {
+      "id": "window.minimize",
+      "category": "Windows",
+      "title": "Minimize window",
+      "keys": [
+        "Super+H"
+      ],
+      "keywords": [
+        "hide",
+        "shrink",
+        "tuck",
+        "away"
+      ],
+      "action": "window.minimize"
+    },
+    {
+      "id": "window.restore-last",
+      "category": "Windows",
+      "title": "Restore last minimized window",
+      "keys": [
+        "Super+Shift+H"
+      ],
+      "keywords": [
+        "unminimize",
+        "bring",
+        "back",
+        "show",
+        "window"
+      ],
+      "action": "window.restore-last"
+    },
+    {
+      "id": "window.zone.left",
+      "category": "Windows",
+      "title": "Place window in left half",
+      "keys": [
+        "Super+Alt+Left"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "half",
+        "side"
+      ],
+      "action": "window.zone.left"
+    },
+    {
+      "id": "window.zone.right",
+      "category": "Windows",
+      "title": "Place window in right half",
+      "keys": [
+        "Super+Alt+Right"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "half",
+        "side"
+      ],
+      "action": "window.zone.right"
+    },
+    {
+      "id": "window.zone.top",
+      "category": "Windows",
+      "title": "Place window in top half",
+      "keys": [
+        "Super+Alt+Up"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "half"
+      ],
+      "action": "window.zone.top"
+    },
+    {
+      "id": "window.zone.bottom",
+      "category": "Windows",
+      "title": "Place window in bottom half",
+      "keys": [
+        "Super+Alt+Down"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "half"
+      ],
+      "action": "window.zone.bottom"
+    },
+    {
+      "id": "window.zone.top_left",
+      "category": "Windows",
+      "title": "Place window in top left quarter",
+      "keys": [
+        "Super+Alt+1"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "corner"
+      ],
+      "action": "window.zone.top_left"
+    },
+    {
+      "id": "window.zone.top_right",
+      "category": "Windows",
+      "title": "Place window in top right quarter",
+      "keys": [
+        "Super+Alt+2"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "corner"
+      ],
+      "action": "window.zone.top_right"
+    },
+    {
+      "id": "window.zone.bottom_left",
+      "category": "Windows",
+      "title": "Place window in bottom left quarter",
+      "keys": [
+        "Super+Alt+3"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "corner"
+      ],
+      "action": "window.zone.bottom_left"
+    },
+    {
+      "id": "window.zone.bottom_right",
+      "category": "Windows",
+      "title": "Place window in bottom right quarter",
+      "keys": [
+        "Super+Alt+4"
+      ],
+      "keywords": [
+        "snap",
+        "tile",
+        "corner"
+      ],
+      "action": "window.zone.bottom_right"
+    },
+    {
+      "id": "window.zone.center",
+      "category": "Windows",
+      "title": "Center window at 80 percent size",
+      "keys": [
+        "Super+Alt+C"
+      ],
+      "keywords": [
+        "centre",
+        "middle",
+        "window"
+      ],
+      "action": "window.zone.center"
+    },
+    {
+      "id": "window.split",
+      "category": "Windows",
+      "title": "Toggle tiled split orientation",
+      "keys": [
+        "Super+J"
+      ],
+      "keywords": [
+        "horizontal",
+        "vertical",
+        "tile",
+        "direction"
+      ]
+    },
+    {
+      "id": "focus.left",
+      "category": "Windows",
+      "title": "Focus window left",
+      "keys": [
+        "Super+Left"
+      ],
+      "keywords": [
+        "switch",
+        "window",
+        "go",
+        "select"
+      ],
+      "action": "focus.left"
+    },
+    {
+      "id": "window.nudge.left",
+      "category": "Windows",
+      "title": "Move window left",
+      "keys": [
+        "Super+Shift+Left"
+      ],
+      "keywords": [
+        "shift",
+        "small",
+        "step"
+      ],
+      "action": "window.nudge.left"
+    },
+    {
+      "id": "window.move.left",
+      "category": "Windows",
+      "title": "Move window to the left edge",
+      "keys": [
+        "Super+Shift+Space+Left"
+      ],
+      "keywords": [
+        "send",
+        "edge",
+        "snap"
+      ],
+      "action": "window.move.left"
+    },
+    {
+      "id": "focus.right",
+      "category": "Windows",
+      "title": "Focus window right",
+      "keys": [
+        "Super+Right"
+      ],
+      "keywords": [
+        "switch",
+        "window",
+        "go",
+        "select"
+      ],
+      "action": "focus.right"
+    },
+    {
+      "id": "window.nudge.right",
+      "category": "Windows",
+      "title": "Move window right",
+      "keys": [
+        "Super+Shift+Right"
+      ],
+      "keywords": [
+        "shift",
+        "small",
+        "step"
+      ],
+      "action": "window.nudge.right"
+    },
+    {
+      "id": "window.move.right",
+      "category": "Windows",
+      "title": "Move window to the right edge",
+      "keys": [
+        "Super+Shift+Space+Right"
+      ],
+      "keywords": [
+        "send",
+        "edge",
+        "snap"
+      ],
+      "action": "window.move.right"
+    },
+    {
+      "id": "focus.up",
+      "category": "Windows",
+      "title": "Focus window up",
+      "keys": [
+        "Super+Up"
+      ],
+      "keywords": [
+        "switch",
+        "window",
+        "go",
+        "select"
+      ],
+      "action": "focus.up"
+    },
+    {
+      "id": "window.nudge.up",
+      "category": "Windows",
+      "title": "Move window up",
+      "keys": [
+        "Super+Shift+Up"
+      ],
+      "keywords": [
+        "shift",
+        "small",
+        "step"
+      ],
+      "action": "window.nudge.up"
+    },
+    {
+      "id": "window.move.up",
+      "category": "Windows",
+      "title": "Move window to the top edge",
+      "keys": [
+        "Super+Shift+Space+Up"
+      ],
+      "keywords": [
+        "send",
+        "edge",
+        "snap"
+      ],
+      "action": "window.move.up"
+    },
+    {
+      "id": "focus.down",
+      "category": "Windows",
+      "title": "Focus window down",
+      "keys": [
+        "Super+Down"
+      ],
+      "keywords": [
+        "switch",
+        "window",
+        "go",
+        "select"
+      ],
+      "action": "focus.down"
+    },
+    {
+      "id": "window.nudge.down",
+      "category": "Windows",
+      "title": "Move window down",
+      "keys": [
+        "Super+Shift+Down"
+      ],
+      "keywords": [
+        "shift",
+        "small",
+        "step"
+      ],
+      "action": "window.nudge.down"
+    },
+    {
+      "id": "window.move.down",
+      "category": "Windows",
+      "title": "Move window to the bottom edge",
+      "keys": [
+        "Super+Shift+Space+Down"
+      ],
+      "keywords": [
+        "send",
+        "edge",
+        "snap"
+      ],
+      "action": "window.move.down"
+    },
+    {
+      "id": "window.resize.left",
+      "category": "Windows",
+      "title": "Make window narrower",
+      "keys": [
+        "Super+Ctrl+Left"
+      ],
+      "keywords": [
+        "size",
+        "bigger",
+        "smaller"
+      ],
+      "action": "window.resize.left"
+    },
+    {
+      "id": "window.resize.right",
+      "category": "Windows",
+      "title": "Make window wider",
+      "keys": [
+        "Super+Ctrl+Right"
+      ],
+      "keywords": [
+        "size",
+        "bigger",
+        "smaller"
+      ],
+      "action": "window.resize.right"
+    },
+    {
+      "id": "window.resize.up",
+      "category": "Windows",
+      "title": "Make window shorter",
+      "keys": [
+        "Super+Ctrl+Up"
+      ],
+      "keywords": [
+        "size",
+        "bigger",
+        "smaller"
+      ],
+      "action": "window.resize.up"
+    },
+    {
+      "id": "window.resize.down",
+      "category": "Windows",
+      "title": "Make window taller",
+      "keys": [
+        "Super+Ctrl+Down"
+      ],
+      "keywords": [
+        "size",
+        "bigger",
+        "smaller"
+      ],
+      "action": "window.resize.down"
+    },
+    {
+      "id": "workspace.1",
+      "category": "Workspaces",
+      "title": "Switch to workspace 1",
+      "keys": [
+        "Super+1"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.1"
+    },
+    {
+      "id": "window.workspace.1",
+      "category": "Workspaces",
+      "title": "Move window to workspace 1",
+      "keys": [
+        "Super+Shift+1"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.1"
+    },
+    {
+      "id": "workspace.2",
+      "category": "Workspaces",
+      "title": "Switch to workspace 2",
+      "keys": [
+        "Super+2"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.2"
+    },
+    {
+      "id": "window.workspace.2",
+      "category": "Workspaces",
+      "title": "Move window to workspace 2",
+      "keys": [
+        "Super+Shift+2"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.2"
+    },
+    {
+      "id": "workspace.3",
+      "category": "Workspaces",
+      "title": "Switch to workspace 3",
+      "keys": [
+        "Super+3"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.3"
+    },
+    {
+      "id": "window.workspace.3",
+      "category": "Workspaces",
+      "title": "Move window to workspace 3",
+      "keys": [
+        "Super+Shift+3"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.3"
+    },
+    {
+      "id": "workspace.4",
+      "category": "Workspaces",
+      "title": "Switch to workspace 4",
+      "keys": [
+        "Super+4"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.4"
+    },
+    {
+      "id": "window.workspace.4",
+      "category": "Workspaces",
+      "title": "Move window to workspace 4",
+      "keys": [
+        "Super+Shift+4"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.4"
+    },
+    {
+      "id": "workspace.5",
+      "category": "Workspaces",
+      "title": "Switch to workspace 5",
+      "keys": [
+        "Super+5"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.5"
+    },
+    {
+      "id": "window.workspace.5",
+      "category": "Workspaces",
+      "title": "Move window to workspace 5",
+      "keys": [
+        "Super+Shift+5"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.5"
+    },
+    {
+      "id": "workspace.6",
+      "category": "Workspaces",
+      "title": "Switch to workspace 6",
+      "keys": [
+        "Super+6"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.6"
+    },
+    {
+      "id": "window.workspace.6",
+      "category": "Workspaces",
+      "title": "Move window to workspace 6",
+      "keys": [
+        "Super+Shift+6"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.6"
+    },
+    {
+      "id": "workspace.7",
+      "category": "Workspaces",
+      "title": "Switch to workspace 7",
+      "keys": [
+        "Super+7"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.7"
+    },
+    {
+      "id": "window.workspace.7",
+      "category": "Workspaces",
+      "title": "Move window to workspace 7",
+      "keys": [
+        "Super+Shift+7"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.7"
+    },
+    {
+      "id": "workspace.8",
+      "category": "Workspaces",
+      "title": "Switch to workspace 8",
+      "keys": [
+        "Super+8"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.8"
+    },
+    {
+      "id": "window.workspace.8",
+      "category": "Workspaces",
+      "title": "Move window to workspace 8",
+      "keys": [
+        "Super+Shift+8"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.8"
+    },
+    {
+      "id": "workspace.9",
+      "category": "Workspaces",
+      "title": "Switch to workspace 9",
+      "keys": [
+        "Super+9"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.9"
+    },
+    {
+      "id": "window.workspace.9",
+      "category": "Workspaces",
+      "title": "Move window to workspace 9",
+      "keys": [
+        "Super+Shift+9"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.9"
+    },
+    {
+      "id": "workspace.10",
+      "category": "Workspaces",
+      "title": "Switch to workspace 10",
+      "keys": [
+        "Super+0"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ],
+      "action": "workspace.10"
+    },
+    {
+      "id": "window.workspace.10",
+      "category": "Workspaces",
+      "title": "Move window to workspace 10",
+      "keys": [
+        "Super+Shift+0"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.10"
+    },
+    {
+      "id": "workspace.wheel-next",
+      "category": "Mouse",
+      "title": "Cycle workspace forward on this monitor",
+      "keys": [
+        "Super+Wheel down"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ]
+    },
+    {
+      "id": "workspace.wheel-previous",
+      "category": "Mouse",
+      "title": "Cycle workspace backward on this monitor",
+      "keys": [
+        "Super+Wheel up"
+      ],
+      "keywords": [
+        "desktop",
+        "go",
+        "switch",
+        "virtual"
+      ]
+    },
+    {
+      "id": "window.drag",
+      "category": "Mouse",
+      "title": "Drag window with left mouse button",
+      "keys": [
+        "Super+Left drag"
+      ],
+      "keywords": [
+        "mouse",
+        "move"
+      ]
+    },
+    {
+      "id": "window.drag-resize",
+      "category": "Mouse",
+      "title": "Resize window with right mouse button",
+      "keys": [
+        "Super+Right drag"
+      ],
+      "keywords": [
+        "mouse",
+        "move"
+      ]
+    },
+    {
+      "id": "audio.volume-up",
+      "category": "Audio",
+      "title": "Raise speaker volume by 5 percent",
+      "keys": [
+        "Volume up"
+      ],
+      "keywords": [
+        "louder",
+        "sound",
+        "speakers",
+        "increase"
+      ],
+      "argv": [
+        "/usr/bin/wpctl",
+        "set-volume",
+        "-l",
+        "1",
+        "@DEFAULT_AUDIO_SINK@",
+        "5%+"
+      ]
+    },
+    {
+      "id": "audio.volume-down",
+      "category": "Audio",
+      "title": "Lower speaker volume by 5 percent",
+      "keys": [
+        "Volume down"
+      ],
+      "keywords": [
+        "quieter",
+        "sound",
+        "speakers",
+        "decrease",
+        "softer"
+      ],
+      "argv": [
+        "/usr/bin/wpctl",
+        "set-volume",
+        "@DEFAULT_AUDIO_SINK@",
+        "5%-"
+      ]
+    },
+    {
+      "id": "audio.speaker-mute",
+      "category": "Audio",
+      "title": "Toggle speaker mute",
+      "keys": [
+        "Mute"
+      ],
+      "keywords": [
+        "silence",
+        "sound",
+        "off",
+        "unmute",
+        "speakers"
+      ],
+      "argv": [
+        "/usr/bin/wpctl",
+        "set-mute",
+        "@DEFAULT_AUDIO_SINK@",
+        "toggle"
+      ]
+    },
+    {
+      "id": "audio.microphone-mute",
+      "category": "Audio",
+      "title": "Toggle microphone mute",
+      "keys": [
+        "Mic mute"
+      ],
+      "keywords": [
+        "mic",
+        "silence",
+        "unmute"
+      ],
+      "argv": [
+        "/usr/bin/wpctl",
+        "set-mute",
+        "@DEFAULT_AUDIO_SOURCE@",
+        "toggle"
+      ]
+    },
+    {
+      "id": "brightness.up",
+      "category": "Display",
+      "title": "Raise screen brightness by 5 percent",
+      "keys": [
+        "Brightness up"
+      ],
+      "keywords": [
+        "brighter",
+        "screen",
+        "light",
+        "backlight"
+      ],
+      "argv": [
+        "/usr/bin/brightnessctl",
+        "set",
+        "+5%"
+      ]
+    },
+    {
+      "id": "brightness.down",
+      "category": "Display",
+      "title": "Lower screen brightness by 5 percent",
+      "keys": [
+        "Brightness down"
+      ],
+      "keywords": [
+        "dimmer",
+        "darker",
+        "screen",
+        "light",
+        "backlight"
+      ],
+      "argv": [
+        "/usr/bin/brightnessctl",
+        "--min-value=2",
+        "set",
+        "5%-"
+      ]
+    },
+    {
+      "id": "system.reload",
+      "category": "System",
+      "title": "Reload desktop configuration",
+      "keys": [
+        "Super+Shift+R"
+      ],
+      "keywords": [
+        "refresh",
+        "restart",
+        "config",
+        "configuration",
+        "hyprland"
+      ],
+      "action": "reload"
+    },
+    {
+      "id": "system.panel",
+      "category": "System",
+      "title": "Start panel if it has exited",
+      "keys": [
+        "Super+Ctrl+R"
+      ],
+      "keywords": [
+        "bar",
+        "quickshell",
+        "shell",
+        "dock",
+        "restart"
+      ],
+      "argv": [
+        "/usr/bin/quickshell",
+        "--no-duplicate"
+      ]
+    },
+    {
+      "id": "session.lock",
+      "category": "Session",
+      "title": "Lock screen",
+      "keys": [
+        "Super+L"
+      ],
+      "keywords": [
+        "lock",
+        "screen",
+        "secure",
+        "away"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-lock"
+      ]
+    },
+    {
+      "id": "session.logout",
+      "category": "Session",
+      "title": "Log out (confirmation required)",
+      "keys": [],
+      "keywords": [
+        "sign",
+        "out",
+        "exit",
+        "leave",
+        "session"
+      ],
+      "action": "logout"
+    },
+    {
+      "id": "power.menu",
+      "category": "Power",
+      "title": "Power and battery controls",
+      "keys": [],
+      "keywords": [
+        "battery",
+        "shutdown",
+        "sleep",
+        "restart"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "menu"
+      ]
+    },
+    {
+      "id": "power.keep-awake-toggle",
+      "category": "Power",
+      "title": "Toggle keep awake until logout",
+      "keys": [],
+      "keywords": [
+        "caffeine",
+        "stay",
+        "awake",
+        "no",
+        "sleep",
+        "prevent",
+        "suspend"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "keep-awake-toggle"
+      ]
+    },
+    {
+      "id": "power.suspend",
+      "category": "Power",
+      "title": "Sleep (confirm)",
+      "keys": [],
+      "keywords": [
+        "sleep",
+        "standby"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "suspend"
+      ]
+    },
+    {
+      "id": "power.hibernate",
+      "category": "Power",
+      "title": "Hibernate (confirm)",
+      "keys": [],
+      "keywords": [
+        "sleep",
+        "disk"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "hibernate"
+      ]
+    },
+    {
+      "id": "power.reboot",
+      "category": "Power",
+      "title": "Restart (confirm)",
+      "keys": [],
+      "keywords": [
+        "reboot",
+        "restart",
+        "computer"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "reboot"
+      ]
+    },
+    {
+      "id": "power.poweroff",
+      "category": "Power",
+      "title": "Shut down (confirm)",
+      "keys": [],
+      "keywords": [
+        "shutdown",
+        "turn",
+        "off",
+        "power",
+        "off",
+        "computer"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-power",
+        "--notify-errors",
+        "poweroff"
+      ]
+    },
+    {
+      "id": "asus.settings",
+      "category": "System",
+      "title": "ASUS keyboard lighting, fans, battery and firmware settings",
+      "keys": [],
+      "keywords": [
+        "rog",
+        "tuf",
+        "backlight",
+        "rgb",
+        "fan",
+        "battery",
+        "charge",
+        "limit",
+        "laptop"
+      ],
+      "argv": [
+        "/usr/bin/rog-control-center",
+        "--windowed"
+      ]
+    },
+    {
+      "id": "system.taskmanager",
+      "category": "System",
+      "title": "Task manager",
+      "keys": [
+        "Ctrl+Shift+Esc"
+      ],
+      "keywords": [
+        "processes",
+        "kill",
+        "end",
+        "task",
+        "cpu",
+        "memory",
+        "ram",
+        "performance",
+        "monitor",
+        "frozen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-taskmanager"
+      ]
+    },
+    {
+      "id": "system.startup",
+      "category": "System",
+      "title": "Startup apps",
+      "keys": [],
+      "keywords": [
+        "autostart",
+        "boot",
+        "login",
+        "apps"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-taskmanager",
+        "--page",
+        "startup"
+      ]
+    },
+    {
+      "id": "system.services",
+      "category": "System",
+      "title": "Services",
+      "keys": [],
+      "keywords": [
+        "daemons",
+        "systemd",
+        "units",
+        "background"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-taskmanager",
+        "--page",
+        "services"
+      ]
+    },
+    {
+      "id": "capture.region",
+      "category": "Capture",
+      "title": "Screenshot a region: save, copy, share or edit",
+      "keys": [
+        "Print",
+        "Super+Print",
+        "Super+Shift+S"
+      ],
+      "keywords": [
+        "screenshot",
+        "snip",
+        "crop",
+        "capture",
+        "selection",
+        "print",
+        "screen",
+        "grab"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "region"
+      ]
+    },
+    {
+      "id": "capture.full",
+      "category": "Capture",
+      "title": "Screenshot all screens: save and copy",
+      "keys": [
+        "Shift+Print"
+      ],
+      "keywords": [
+        "screenshot",
+        "print",
+        "screen",
+        "grab",
+        "capture"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "full"
+      ]
+    },
+    {
+      "id": "capture.record-toggle",
+      "category": "Capture",
+      "title": "Record a region / stop recording",
+      "keys": [
+        "Ctrl+Print"
+      ],
+      "keywords": [
+        "screen",
+        "recording",
+        "video",
+        "capture",
+        "record"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "record-toggle",
+        "--region"
+      ]
+    },
+    {
+      "id": "capture.record-screen",
+      "category": "Capture",
+      "title": "Record the screen / stop recording",
+      "keys": [
+        "Super+Ctrl+Print"
+      ],
+      "keywords": [
+        "screen",
+        "recording",
+        "video",
+        "capture",
+        "record"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "record-toggle",
+        "--screen"
+      ]
+    },
+    {
+      "id": "capture.record-stop",
+      "category": "Capture",
+      "title": "Stop desktop screen recording",
+      "keys": [
+        "Super+Shift+Print"
+      ],
+      "keywords": [
+        "end",
+        "finish",
+        "screen",
+        "recording"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "record-stop"
+      ]
+    },
+    {
+      "id": "capture.replay-toggle",
+      "category": "Capture",
+      "title": "Turn instant replay on or off",
+      "keys": [
+        "Super+Alt+R"
+      ],
+      "keywords": [
+        "clip",
+        "clips",
+        "highlights",
+        "shadowplay",
+        "gaming"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "replay",
+        "toggle"
+      ]
+    },
+    {
+      "id": "capture.replay-save",
+      "category": "Capture",
+      "title": "Save the instant replay",
+      "keys": [
+        "Alt+F10"
+      ],
+      "keywords": [
+        "clip",
+        "clips",
+        "highlights",
+        "shadowplay",
+        "gaming"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "replay",
+        "save"
+      ]
+    },
+    {
+      "id": "capture.replay-menu",
+      "category": "Capture",
+      "title": "Instant replay: save, length, sound and screen",
+      "keys": [],
+      "keywords": [
+        "clip",
+        "clips",
+        "highlights",
+        "shadowplay",
+        "gaming"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "replay",
+        "menu"
+      ]
+    },
+    {
+      "id": "apps.editor",
+      "category": "Applications",
+      "title": "Open Zed code editor",
+      "keys": [],
+      "keywords": [
+        "code",
+        "programming",
+        "ide",
+        "text",
+        "editor",
+        "zed"
+      ],
+      "argv": [
+        "/usr/bin/zeditor"
+      ]
+    },
+    {
+      "id": "apps.bitwarden",
+      "category": "Applications",
+      "title": "Open Bitwarden password manager",
+      "keys": [],
+      "keywords": [
+        "passwords",
+        "vault",
+        "logins",
+        "secrets"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-bitwarden"
+      ]
+    },
+    {
+      "id": "clipboard.history",
+      "category": "Clipboard",
+      "title": "Search clipboard history",
+      "keys": [
+        "Super+Shift+V"
+      ],
+      "keywords": [
+        "copy",
+        "paste",
+        "copied",
+        "history",
+        "cliphist"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-clipboard",
+        "menu"
+      ]
+    },
+    {
+      "id": "clipboard.manage",
+      "category": "Clipboard",
+      "title": "Pin or remove clipboard history",
+      "keys": [],
+      "keywords": [
+        "copy",
+        "paste",
+        "history",
+        "delete"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-clipboard",
+        "manage"
+      ]
+    },
+    {
+      "id": "clipboard.save",
+      "category": "Clipboard",
+      "title": "Save current clipboard explicitly (browser copies skipped)",
+      "keys": [],
+      "keywords": [
+        "copy",
+        "paste",
+        "keep"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-clipboard",
+        "save-current"
+      ]
+    },
+    {
+      "id": "clipboard.pause",
+      "category": "Clipboard",
+      "title": "Pause or resume clipboard history",
+      "keys": [],
+      "keywords": [
+        "copy",
+        "paste",
+        "history",
+        "stop",
+        "private"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-clipboard",
+        "toggle"
+      ]
+    },
+    {
+      "id": "capture.settings",
+      "category": "Capture",
+      "title": "Recording controls and audio settings",
+      "keys": [
+        "Super+Alt+Print"
+      ],
+      "keywords": [
+        "screenshot",
+        "recording",
+        "microphone",
+        "options"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-capture",
+        "menu"
+      ]
+    },
+    {
+      "id": "webcam.toggle",
+      "category": "Capture",
+      "title": "Show or hide the camera bubble",
+      "keys": [
+        "Super+Alt+W"
+      ],
+      "keywords": [
+        "camera",
+        "webcam",
+        "face",
+        "cam",
+        "video"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-webcam",
+        "toggle"
+      ]
+    },
+    {
+      "id": "webcam.menu",
+      "category": "Capture",
+      "title": "Camera bubble: camera, position and size",
+      "keys": [],
+      "keywords": [
+        "camera",
+        "webcam",
+        "face",
+        "cam",
+        "video"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-webcam",
+        "menu"
+      ]
+    },
+    {
+      "id": "presentation.toggle",
+      "category": "Presentation",
+      "title": "Toggle presentation mode",
+      "keys": [
+        "Super+Shift+D"
+      ],
+      "keywords": [
+        "present",
+        "slides",
+        "do",
+        "not",
+        "disturb",
+        "mode"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "toggle"
+      ]
+    },
+    {
+      "id": "presentation.menu",
+      "category": "Presentation",
+      "title": "Presentation automatic mode and notification history",
+      "keys": [],
+      "keywords": [
+        "present",
+        "slides",
+        "do",
+        "not",
+        "disturb",
+        "mode"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "menu"
+      ]
+    },
+    {
+      "id": "presentation.present",
+      "category": "Presentation",
+      "title": "Start or stop presenting",
+      "keys": [
+        "Super+Shift+P"
+      ],
+      "keywords": [
+        "slides",
+        "projector",
+        "screen",
+        "share",
+        "talk"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "present",
+        "toggle"
+      ]
+    },
+    {
+      "id": "presentation.options",
+      "category": "Presentation",
+      "title": "Presenting options: mirror, draw, zoom, a PDF, presentation mode",
+      "keys": [],
+      "keywords": [
+        "projector",
+        "slides",
+        "talk"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "present",
+        "menu"
+      ]
+    },
+    {
+      "id": "presentation.mirror",
+      "category": "Presentation",
+      "title": "Mirror this screen to a projector / stop mirroring",
+      "keys": [],
+      "keywords": [
+        "projector",
+        "second",
+        "screen",
+        "duplicate",
+        "hdmi",
+        "tv"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "mirror",
+        "toggle"
+      ]
+    },
+    {
+      "id": "presentation.freeze",
+      "category": "Presentation",
+      "title": "Freeze or unfreeze the projector's picture",
+      "keys": [],
+      "keywords": [
+        "projector",
+        "pause",
+        "screen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "mirror",
+        "freeze"
+      ]
+    },
+    {
+      "id": "presentation.pdf",
+      "category": "Presentation",
+      "title": "Present a PDF with speaker notes",
+      "keys": [],
+      "keywords": [
+        "slides",
+        "speaker",
+        "notes",
+        "talk"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "pdf"
+      ]
+    },
+    {
+      "id": "presentation.zoom-in",
+      "category": "Presentation",
+      "title": "Zoom in at the pointer",
+      "keys": [
+        "Super+="
+      ],
+      "keywords": [
+        "magnify",
+        "bigger",
+        "screen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "zoom",
+        "in"
+      ]
+    },
+    {
+      "id": "presentation.zoom-out",
+      "category": "Presentation",
+      "title": "Zoom out",
+      "keys": [
+        "Super+-"
+      ],
+      "keywords": [
+        "magnify",
+        "smaller",
+        "screen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "zoom",
+        "out"
+      ]
+    },
+    {
+      "id": "presentation.zoom-toggle",
+      "category": "Presentation",
+      "title": "Zoom 2x at the pointer / back",
+      "keys": [
+        "Super+Ctrl+Z"
+      ],
+      "keywords": [
+        "magnify",
+        "screen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "zoom",
+        "toggle"
+      ]
+    },
+    {
+      "id": "presentation.zoom-reset",
+      "category": "Presentation",
+      "title": "Reset the zoom",
+      "keys": [],
+      "keywords": [
+        "magnify",
+        "normal",
+        "screen"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-presentation",
+        "--notify-errors",
+        "zoom",
+        "reset"
+      ]
+    },
+    {
+      "id": "presentation.draw",
+      "category": "Presentation",
+      "title": "Draw on screen",
+      "keys": [
+        "Super+Shift+I"
+      ],
+      "keywords": [
+        "annotate",
+        "pen",
+        "whiteboard",
+        "sketch",
+        "screen",
+        "markup",
+        "highlight"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-present-overlay",
+        "--notify-errors",
+        "ink",
+        "on"
+      ]
+    },
+    {
+      "id": "presentation.spotlight",
+      "category": "Presentation",
+      "title": "Turn the spotlight on / off",
+      "keys": [
+        "While drawing: S"
+      ],
+      "keywords": [
+        "highlight",
+        "cursor",
+        "pointer",
+        "focus"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-present-overlay",
+        "--notify-errors",
+        "spotlight",
+        "toggle"
+      ]
+    },
+    {
+      "id": "presentation.keys",
+      "category": "Presentation",
+      "title": "Show / hide shortcut keys on screen",
+      "keys": [
+        "Super+Shift+K"
+      ],
+      "keywords": [
+        "keystrokes",
+        "show",
+        "keys",
+        "screencast"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-present-overlay",
+        "--notify-errors",
+        "keys",
+        "toggle"
+      ]
+    },
+    {
+      "id": "voice.dictate",
+      "category": "Voice",
+      "title": "Start / stop local dictation",
+      "keys": [
+        "Super+Ctrl+Space"
+      ],
+      "keywords": [
+        "speech",
+        "text",
+        "voice",
+        "typing",
+        "talk",
+        "type",
+        "microphone"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "toggle"
+      ]
+    },
+    {
+      "id": "voice.agent",
+      "category": "Voice",
+      "title": "Start / stop voice question to admin agent",
+      "keys": [
+        "Super+Shift+A"
+      ],
+      "keywords": [
+        "ask",
+        "assistant",
+        "speak",
+        "question",
+        "microphone"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "agent-toggle"
+      ]
+    },
+    {
+      "id": "voice.menu",
+      "category": "Voice",
+      "title": "Dictation controls and microphone settings",
+      "keys": [],
+      "keywords": [
+        "microphone",
+        "speech",
+        "text",
+        "voice",
+        "typing"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "menu"
+      ]
+    },
+    {
+      "id": "voice.stop",
+      "category": "Voice",
+      "title": "Stop microphone and transcribe locally",
+      "keys": [],
+      "keywords": [
+        "finish",
+        "microphone",
+        "speech",
+        "text"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "stop"
+      ]
+    },
+    {
+      "id": "voice.cancel",
+      "category": "Voice",
+      "title": "Cancel dictation and discard its draft",
+      "keys": [],
+      "keywords": [
+        "discard",
+        "microphone",
+        "speech",
+        "text"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "cancel"
+      ]
+    },
+    {
+      "id": "voice.preview",
+      "category": "Voice",
+      "title": "Review last dictation draft",
+      "keys": [],
+      "keywords": [
+        "transcript",
+        "speech",
+        "text"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-dictation",
+        "preview"
+      ]
+    },
+    {
+      "id": "speech.selection",
+      "category": "Speech",
+      "title": "Read selected text aloud",
+      "keys": [
+        "Super+Ctrl+S"
+      ],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "read",
+        "aloud",
+        "speak",
+        "narrate"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "selected"
+      ]
+    },
+    {
+      "id": "speech.clipboard",
+      "category": "Speech",
+      "title": "Read copied text aloud",
+      "keys": [],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "read",
+        "aloud",
+        "speak",
+        "narrate"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "clipboard"
+      ]
+    },
+    {
+      "id": "speech.stop",
+      "category": "Speech",
+      "title": "Stop speech and clear its queue",
+      "keys": [
+        "Super+Ctrl+Esc"
+      ],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "silence",
+        "quiet"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-agent",
+        "stop-speech",
+        "--all"
+      ]
+    },
+    {
+      "id": "speech.mute",
+      "category": "Speech",
+      "title": "Mute / unmute text to speech",
+      "keys": [
+        "Super+Ctrl+M"
+      ],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "silence"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "mute",
+        "toggle"
+      ]
+    },
+    {
+      "id": "speech.menu",
+      "category": "Speech",
+      "title": "Speech settings, voices and agent replies",
+      "keys": [],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "voices",
+        "narrator"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "menu"
+      ]
+    },
+    {
+      "id": "speech.voice-replies",
+      "category": "Speech",
+      "title": "Toggle spoken voice-question replies",
+      "keys": [],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "talk",
+        "back"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "voice-replies",
+        "toggle"
+      ]
+    },
+    {
+      "id": "speech.agent-replies",
+      "category": "Speech",
+      "title": "Toggle spoken Codex and agent text replies",
+      "keys": [],
+      "keywords": [
+        "text",
+        "speech",
+        "tts",
+        "talk",
+        "back"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-speech",
+        "agent-replies",
+        "toggle"
+      ]
+    },
+    {
+      "id": "images.help",
+      "category": "Images",
+      "title": "Show image viewer shortcut help",
+      "keys": [
+        "In Swayimg: F1"
+      ],
+      "keywords": [
+        "photos",
+        "viewer",
+        "swayimg",
+        "keys"
+      ]
+    },
+    {
+      "id": "images.browse",
+      "category": "Images",
+      "title": "Previous / next image",
+      "keys": [
+        "In Swayimg: Left / Right"
+      ],
+      "keywords": [
+        "photos",
+        "pictures",
+        "next",
+        "back"
+      ]
+    },
+    {
+      "id": "images.zoom",
+      "category": "Images",
+      "title": "Zoom image",
+      "keys": [
+        "In Swayimg: Mouse wheel / + / -"
+      ],
+      "keywords": [
+        "photos",
+        "pictures",
+        "magnify"
+      ]
+    },
+    {
+      "id": "images.gallery",
+      "category": "Images",
+      "title": "Toggle thumbnail gallery",
+      "keys": [
+        "In Swayimg: g / Enter"
+      ],
+      "keywords": [
+        "photos",
+        "pictures",
+        "thumbnails",
+        "grid"
+      ]
+    },
+    {
+      "id": "images.fullscreen",
+      "category": "Images",
+      "title": "Toggle image fullscreen",
+      "keys": [
+        "In Swayimg: f"
+      ],
+      "keywords": [
+        "photos",
+        "pictures",
+        "full",
+        "screen"
+      ]
+    },
+    {
+      "id": "images.animation",
+      "category": "Images",
+      "title": "Pause / resume GIF animation",
+      "keys": [
+        "In Swayimg: Space"
+      ],
+      "keywords": [
+        "gif",
+        "photos",
+        "pictures",
+        "play",
+        "stop"
+      ]
+    },
+    {
+      "id": "notes.new",
+      "category": "Notes",
+      "title": "New Markdown sticky note",
+      "keys": [
+        "Super+Shift+N"
+      ],
+      "keywords": [
+        "sticky",
+        "note",
+        "todo",
+        "memo",
+        "jot",
+        "write",
+        "reminder"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-notes",
+        "new"
+      ]
+    },
+    {
+      "id": "notes.menu",
+      "category": "Notes",
+      "title": "Notes menu in the dock",
+      "keys": [
+        "Super+N"
+      ],
+      "keywords": [
+        "sticky",
+        "notes",
+        "todo",
+        "memos"
+      ]
+    },
+    {
+      "id": "notes.peek",
+      "category": "Notes",
+      "title": "Show all notes / put them back",
+      "keys": [
+        "Super+Ctrl+N"
+      ],
+      "keywords": [
+        "notes",
+        "sticky notes",
+        "show notes",
+        "all notes",
+        "peek",
+        "overview",
+        "todo",
+        "board"
+      ],
+      "action": "notes.peek"
+    },
+    {
+      "id": "notes.list",
+      "category": "Notes",
+      "title": "All GoOSe notes",
+      "keys": [],
+      "keywords": [
+        "sticky",
+        "notes",
+        "todo",
+        "memos",
+        "browse",
+        "find"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/desktop-notes",
+        "list"
+      ]
+    },
+    {
+      "id": "window.workspace.previous",
+      "category": "Windows",
+      "title": "Move window to previous open workspace (circular)",
+      "keys": [
+        "Super+Ctrl+Shift+Left"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.previous"
+    },
+    {
+      "id": "window.workspace.next",
+      "category": "Windows",
+      "title": "Move window to next open workspace (circular)",
+      "keys": [
+        "Super+Ctrl+Shift+Right"
+      ],
+      "keywords": [
+        "send",
+        "desktop",
+        "move",
+        "window"
+      ],
+      "action": "window.workspace.next"
+    },
+    {
+      "id": "images.open",
+      "category": "Images",
+      "title": "Open images in the viewer",
+      "keys": [],
+      "keywords": [
+        "photos",
+        "pictures",
+        "gallery",
+        "view",
+        "browse",
+        "preview",
+        "screenshots",
+        "image viewer"
+      ],
+      "argv": [
+        "/home/xhr1s/.local/bin/goose-view"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+module Goose.Gif
+plugin goosegifplugin

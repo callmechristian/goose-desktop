@@ -1,0 +1,2 @@
+#!/usr/bin/bash
+exec /home/xhr1s/.local/share/goose-notes/venv/bin/python /home/xhr1s/.local/lib/goose-notes/app.py "$@"

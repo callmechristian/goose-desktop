@@ -1,0 +1,21 @@
+[Unit]
+Description=Propose GoOSe Contacts details and facts from Gaggle and Mailgoose
+
+[Service]
+Type=oneshot
+# Reads the other apps' stores read-only; writes only staged cards and activity.db. The user confirms in Clean up.
+ExecStart=%h/.local/bin/desktop-contacts enrich --source all
+# Tier, kind and name-fix suggestions for contacts that have none yet (heuristics first, then capped Haiku).
+ExecStart=%h/.local/bin/desktop-contacts classify
+# Names that break "Given Family": heuristics, evidence from Messenger and Mail, then capped Haiku proposals.
+ExecStart=%h/.local/bin/desktop-contacts names-scan
+# Profile suggestions (CONTACTS-HUB.md 10.3): countries from mobile numbers and addresses, "known since" from the earliest
+# activity. Local, no model; the profile view and Clean up show them as chips to accept or dismiss.
+ExecStart=%h/.local/bin/desktop-contacts profile-scan
+# People saved several times under different names ("Dari", "Dariana K", "Dariana Kessler") and unwanted entries: local
+# candidates, then capped Haiku verdicts in batches; a scan with nothing changed makes no call. Clean up shows the result.
+ExecStart=%h/.local/bin/desktop-contacts dupes-scan
+# Haiku reads new signatures and messages for facts, capped per run and per day (config.json llm caps).
+ExecStart=%h/.local/bin/desktop-contacts extract --what all
+Nice=10
+TimeoutStartSec=30min

@@ -1,0 +1,16 @@
+#!/usr/bin/python3 -I
+"""Open or focus the single GoOSe settings window."""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+CONFIG=Path.home()/'.local/lib/goose-settings/main.qml'
+try:
+ clients=json.loads(subprocess.check_output(['hyprctl','clients','-j'],text=True,timeout=3))
+ for client in clients:
+  if client.get('title')=='GoOSe Settings' and client.get('mapped') and re.fullmatch(r'0x[0-9a-fA-F]+',client.get('address','')):
+   result=subprocess.run(['hyprctl','dispatch','hl.dsp.focus({window="address:'+client['address']+'"})'],capture_output=True,text=True,timeout=3)
+   if result.returncode==0:sys.exit(0)
+except (OSError,ValueError,subprocess.SubprocessError):pass
+sys.exit(subprocess.call(['quickshell','--no-duplicate','--daemonize','--path',str(CONFIG)]))

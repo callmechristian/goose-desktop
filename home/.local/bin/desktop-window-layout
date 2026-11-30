@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+set -euo pipefail
+# The menu opens on the resident palette (goose-pick, fuzzel's dmenu look-alike; fuzzel itself when it is
+# not running). Only a row can be chosen: typed text matches no zone.
+choice=$(printf '%b\n' \
+    'Left half\0icon\x1farrow-left' 'Right half\0icon\x1farrow-right' \
+    'Top half\0icon\x1farrow-up' 'Bottom half\0icon\x1farrow-down' \
+    'Top left quarter\0icon\x1fgrid-2x2' 'Top right quarter\0icon\x1fgrid-2x2' \
+    'Bottom left quarter\0icon\x1fgrid-2x2' 'Bottom right quarter\0icon\x1fgrid-2x2' \
+    'Center (80%)\0icon\x1ftarget' | "$HOME/.local/bin/goose-pick" --dmenu --only-match \
+    --prompt='Window layout: ' --goose-icon=columns-2 --goose-verb=Place) || exit 0
+case "$choice" in
+    'Left half') zone=left ;;
+    'Right half') zone=right ;;
+    'Top half') zone=top ;;
+    'Bottom half') zone=bottom ;;
+    'Top left quarter') zone=top_left ;;
+    'Top right quarter') zone=top_right ;;
+    'Bottom left quarter') zone=bottom_left ;;
+    'Bottom right quarter') zone=bottom_right ;;
+    'Center (80%)') zone=center ;;
+    *) exit 0 ;;
+esac
+exec hyprctl eval "desktop_zones.snap(\"$zone\")"

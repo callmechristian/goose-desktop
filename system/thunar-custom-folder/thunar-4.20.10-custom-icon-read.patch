@@ -1,0 +1,26 @@
+diff --git a/thunar/thunar-file.c b/thunar/thunar-file.c
+index 97fcd90..2778558 100644
+--- a/thunar/thunar-file.c
++++ b/thunar/thunar-file.c
+@@ -1081,0 +1082,9 @@ thunar_file_info_reload (ThunarFile   *file,
++  else if (!thunar_file_is_desktop_file (file))
++    {
++      /* Use the metadata icon for ordinary files and directories. */
++      gchar *custom_icon_name = thunar_file_get_metadata_setting (file, "thunar-custom-icon-name");
++      if (!xfce_str_is_empty (custom_icon_name))
++        file->custom_icon_name = custom_icon_name;
++      else
++        g_free (custom_icon_name);
++    }
+diff --git a/thunarx/thunarx-file-info.h b/thunarx/thunarx-file-info.h
+index 10a58b5..7d21258 100644
+--- a/thunarx/thunarx-file-info.h
++++ b/thunarx/thunarx-file-info.h
+@@ -50,6 +50,7 @@ G_BEGIN_DECLS
+   "unix::gid,unix::uid,unix::mode," \
+   "unix::is-mountpoint," \
+   "metadata::emblems," \
++  "metadata::thunar-custom-icon-name," \
+   "metadata::thunar-view-type," \
+   "metadata::thunar-sort-column,metadata::thunar-sort-order," \
+   "metadata::thunar-zoom-level," \

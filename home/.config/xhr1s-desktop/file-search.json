@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "root": "/home/xhr1s",
+  "excluded_dir_names": [
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    "venv",
+    "build",
+    "dist",
+    "target",
+    "CMakeFiles"
+  ],
+  "excluded_paths": [
+    "/home/xhr1s/desktop-staging"
+  ]
+}

@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""Manual arrangements for existing floating windows in the current workspace."""
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+MAX_BYTES = 1024 * 1024
+MAX_LAYOUTS = 32
+MAX_WINDOWS = 64
+MIN_WIDTH, MIN_HEIGHT = 100, 80
+# The menus open on the resident palette (goose-pick; fuzzel itself when it is not running). Saved
+# layouts are `save` in Settings and the launcher, and each action keeps one glyph in every menu
+# it shows up in: as a row, as the header of the menus it leads to, and on its confirmation.
+GOOSE_PICK = "/home/xhr1s/.local/bin/goose-pick"
+LAYOUT_GLYPH = "save"
+ACTION_GLYPHS = {"Save layout": "save", "Preview layout": "eye", "Restore layout": "rotate-ccw-clock",
+                 "Undo last restore": "undo-2", "Delete layout": "trash", "Replace layout": "save",
+                 "Cancel": "x"}
+
+
+class LayoutError(Exception):
+    pass
+
+
+def text_value(value, limit=256):
+    if (not isinstance(value, str) or not 1 <= len(value) <= limit
+            or any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in value)):
+        raise LayoutError("Names and app classes must be bounded text without control characters.")
+    return value
+
+
+def layout_name(value):
+    return text_value(unicodedata.normalize("NFC", value.strip()), 60)
+
+
+def lua_string(value):
+    return '"' + "".join(f"\\{byte:03d}" for byte in value.encode("utf-8")) + '"'
+
+
+def integer(value, low=-100000, high=100000):
+    if type(value) is not int or not low <= value <= high:
+        raise LayoutError("Invalid bounded integer in layout data.")
+    return value
+
+
+def parsed_integer(value):
+    number = float(value)
+    if not math.isfinite(number) or not number.is_integer():
+        raise ValueError("Expected a finite integer")
+    return int(number)
+
+
+def rectangle(value):
+    if not isinstance(value, list) or len(value) != 4:
+        raise LayoutError("Invalid window rectangle.")
+    return [integer(value[0]), integer(value[1]), integer(value[2], 1), integer(value[3], 1)]
+
+
+def normalized_rectangle(value):
+    if (not isinstance(value, list) or len(value) != 4 or
+            any(type(n) not in (int, float) or not math.isfinite(n) or not 0 <= n <= 1 for n in value)
+            or value[2] <= 0 or value[3] <= 0 or value[0] + value[2] > 1.000001 or value[1] + value[3] > 1.000001):
+        raise LayoutError("Invalid normalized layout rectangle.")
+    return list(value)
+
+
+def identity(value):
+    if not isinstance(value, dict) or set(value) != {"session", "stable_id", "pid", "class", "initial_class"}:
+        raise LayoutError("Invalid saved window identity.")
+    if not isinstance(value["session"], str) or len(value["session"]) != 64 or any(c not in "0123456789abcdef" for c in value["session"]):
+        raise LayoutError("Invalid compositor session binding.")
+    integer(value["stable_id"], 1, 2**53 - 1); integer(value["pid"], 1, 2**31 - 1)
+    text_value(value["class"]); text_value(value["initial_class"])
+    return value
+
+
+def usable(monitor):
+    width, height = monitor["width"], monitor["height"]
+    if monitor["transform"] % 2:
+        width, height = height, width
+    width, height = math.floor(width / monitor["scale"]), math.floor(height / monitor["scale"])
+    left, top, right, bottom = monitor["reserved"]
+    result = [monitor["x"] + left, monitor["y"] + top, width - left - right, height - top - bottom]
+    if result[2] < MIN_WIDTH or result[3] < MIN_HEIGHT:
+        raise LayoutError("The monitor has too little usable space for a saved arrangement.")
+    return result
+
+
+def normalize(rect, area):
+    x, y, w, h = rect; ax, ay, aw, ah = area
+    w, h = min(w, aw), min(h, ah)
+    x, y = min(max(x, ax), ax + aw - w), min(max(y, ay), ay + ah - h)
+    return [(x - ax) / aw, (y - ay) / ah, w / aw, h / ah]
+
+
+def project(rect, area):
+    normalized_rectangle(rect)
+    ax, ay, aw, ah = area
+    w, h = max(MIN_WIDTH, round(rect[2] * aw)), max(MIN_HEIGHT, round(rect[3] * ah))
+    w, h = min(w, aw), min(h, ah)
+    x = min(max(ax + round(rect[0] * aw), ax), ax + aw - w)
+    y = min(max(ay + round(rect[1] * ah), ay), ay + ah - h)
+    return [x, y, w, h]
+
+
+def eligible(window, snapshot):
+    return (window.get("valid_identity", True) and window["workspace"] == snapshot["workspace"] and window["monitor"] == snapshot["monitor"]["id"]
+            and window["mapped"] and window["floating"] and not window["hidden"] and not window["pinned"]
+            and not window["grouped"] and not window["swallowing"] and window["fullscreen"] == 0
+            and window["fullscreen_client"] == 0)
+
+
+def window_identity(window, snapshot):
+    return {"session": snapshot["session"], "stable_id": window["stable_id"], "pid": window["pid"],
+            "class": window["class"], "initial_class": window["initial_class"]}
+
+
+def exact_match(saved, window, snapshot):
+    return saved == window_identity(window, snapshot)
+
+
+def capture(snapshot):
+    area = usable(snapshot["monitor"])
+    counts, slots = Counter(), []
+    for window in sorted(snapshot["windows"], key=lambda value: value["stable_id"]):
+        if not eligible(window, snapshot):
+            continue
+        counts[window["class"]] += 1
+        slots.append({"class": window["class"], "slot": counts[window["class"]],
+                      "rect": normalize(window["rect"], area), "identity": window_identity(window, snapshot)})
+    if not slots:
+        raise LayoutError("There are no normal floating windows on this workspace to save. Arrange some floating windows first.")
+    if len(slots) > MAX_WINDOWS:
+        raise LayoutError("Too many floating windows to save in one arrangement.")
+    return {"saved_at": int(time.time()), "slots": slots}
+
+
+def preview(layout, snapshot):
+    area = usable(snapshot["monitor"])
+    saved_counts = Counter(slot["class"] for slot in layout["slots"])
+    current_counts = Counter(w["class"] for w in snapshot["windows"] if w["workspace"] == snapshot["workspace"])
+    targets, skipped = [], []
+    used = set()
+    for slot in layout["slots"]:
+        saved = slot["identity"]
+        if saved["session"] == snapshot["session"]:
+            found = [w for w in snapshot["windows"] if exact_match(saved, w, snapshot)]
+            reason = "The original window is no longer on this workspace."
+        elif saved_counts[slot["class"]] == 1 and current_counts[slot["class"]] == 1:
+            found = [w for w in snapshot["windows"] if w["class"] == slot["class"]]
+            reason = "The app is missing from this workspace."
+        else:
+            found = []
+            reason = "App-class matching is missing or ambiguous in this session."
+        if len(found) != 1 or not eligible(found[0], snapshot) or found[0]["stable_id"] in used:
+            skipped.append({"class": slot["class"], "slot": slot["slot"], "reason": reason if not found else "Window is protected, tiled, or no longer eligible."})
+            continue
+        window = found[0]; used.add(window["stable_id"])
+        target = project(slot["rect"], area)
+        targets.append({"identity": window_identity(window, snapshot), "workspace": snapshot["workspace"],
+                        "monitor": snapshot["monitor"], "before": list(window["rect"]), "target": target,
+                        "slot": slot["slot"], "status": "pending", "after": None, "undo_attempt": None})
+    return {"workspace": snapshot["workspace"], "session": snapshot["session"], "targets": targets, "skipped": skipped}
+
+
+SNAPSHOT = r'''(function()
+    local function hex(s) return (tostring(s or ""):gsub(".", function(c) return string.format("%02x", string.byte(c)) end)) end
+    local function flag(v) return v and "1" or "0" end
+    local ws=hl.get_active_workspace(); if not ws or ws.special or ws.id<=0 or not ws.monitor then return "UNAVAILABLE" end
+    local m=ws.monitor; if m.active_special_workspace then return "SPECIAL" end
+    if #m.name>256 then return "UNAVAILABLE" end
+    local r=m.reserved
+    local lines={table.concat({"S",ws.id,m.id,hex(m.name),m.x,m.y,m.width,m.height,m.scale,m.transform,r.left or 0,r.top or 0,r.right or 0,r.bottom or 0},"|")}
+    for index,w in ipairs(hl.get_workspace_windows(ws)) do
+        if index>256 then return "TOO_MANY" end
+        if #w.class>1024 or #w.initial_class>1024 then return "OVERSIZED" end
+        if w.workspace and w.monitor then
+            lines[#lines+1]=table.concat({"W",w.stable_id,w.pid,hex(w.class),hex(w.initial_class),w.workspace.id,w.monitor.id,
+                flag(w.mapped),flag(w.floating),flag(w.hidden),flag(w.pinned),flag(w.group~=nil),flag(w.swallowing~=nil),
+                w.fullscreen,w.fullscreen_client,w.at.x,w.at.y,w.size.x,w.size.y},"|")
+        end
+    end
+    return table.concat(lines,"\n")
+end)()'''
+
+
+class IPC:
+    def command(self, *arguments):
+        try:
+            result = subprocess.run(["hyprctl", *arguments], capture_output=True, text=True, timeout=8, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise LayoutError("Hyprland did not respond; existing windows were left alone where possible.") from error
+        if result.returncode or len(result.stdout.encode("utf-8")) > MAX_BYTES:
+            raise LayoutError("Hyprland rejected the request or returned too much data.")
+        return result.stdout.strip()
+
+    def snapshot(self):
+        signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if not signature or len(signature) > 256:
+            raise LayoutError("A current Hyprland session is required.")
+        session = hashlib.sha256(signature.encode()).hexdigest()
+        data = self.command("repl", SNAPSHOT)
+        if data in ("UNAVAILABLE", "SPECIAL", "TOO_MANY", "OVERSIZED"):
+            raise LayoutError("Use a normal visible workspace with no special-workspace overlay.")
+        lines = data.splitlines()
+        whole = parsed_integer
+        try:
+            head = lines[0].split("|")
+            if len(head) != 14 or head[0] != "S": raise ValueError("header")
+            monitor = {"id": whole(head[2]), "name": bytes.fromhex(head[3]).decode(), "x": whole(head[4]), "y": whole(head[5]),
+                       "width": whole(head[6]), "height": whole(head[7]), "scale": float(head[8]), "transform": whole(head[9]),
+                       "reserved": [math.ceil(float(value)) for value in head[10:14]]}
+            result = {"session": session, "workspace": whole(head[1]), "monitor": monitor, "windows": []}
+            for line in lines[1:]:
+                fields = line.split("|")
+                if len(fields) != 19 or fields[0] != "W": raise ValueError("window")
+                window = {"stable_id": whole(fields[1]), "pid": whole(fields[2]), "class": bytes.fromhex(fields[3]).decode(),
+                          "initial_class": bytes.fromhex(fields[4]).decode(), "workspace": whole(fields[5]), "monitor": whole(fields[6])}
+                for index, key in enumerate(("mapped", "floating", "hidden", "pinned", "grouped", "swallowing"), 7):
+                    if fields[index] not in ("0", "1"): raise ValueError("flag")
+                    window[key] = fields[index] == "1"
+                window.update(fullscreen=whole(fields[13]), fullscreen_client=whole(fields[14]), rect=[whole(n) for n in fields[15:19]])
+                # Invalid app identifiers cannot become persistent match keys or Lua strings.
+                try: text_value(window["class"])
+                except LayoutError: continue
+                try: identity(window_identity(window, result)); rectangle(window["rect"])
+                except LayoutError: window["valid_identity"] = False
+                result["windows"].append(window)
+            validate_monitor(monitor)
+            integer(result["workspace"], 1, 2**31 - 1)
+            if len(result["windows"]) > MAX_WINDOWS * 4: raise ValueError("too many windows")
+            return result
+        except (ValueError, IndexError, UnicodeError, OverflowError) as error:
+            raise LayoutError("Unexpected Hyprland projection; no arrangement was changed.") from error
+
+    def place(self, entry, expected, target):
+        response = self.command("repl", mutation_code(entry, expected, target))
+        if response == "SKIPPED": return {"status": "skipped", "after": None}
+        parts = response.split("|")
+        if len(parts) != 5 or parts[0] not in ("APPLIED", "FAILED"):
+            raise LayoutError("The window's final position could not be confirmed; Undo was retained.")
+        try: after = rectangle([parsed_integer(value) for value in parts[1:]])
+        except (ValueError, LayoutError) as error: raise LayoutError("The window's final position could not be confirmed; Undo was retained.") from error
+        return {"status": "failed" if parts[0] == "FAILED" else "applied" if after == target else "partial", "after": after}
+
+
+def validate_monitor(monitor):
+    if not isinstance(monitor, dict) or set(monitor) != {"id", "name", "x", "y", "width", "height", "scale", "transform", "reserved"}:
+        raise LayoutError("Invalid monitor geometry.")
+    integer(monitor["id"], 0, 2**31 - 1); text_value(monitor["name"], 128)
+    integer(monitor["x"]); integer(monitor["y"])
+    integer(monitor["width"], 1, 32768); integer(monitor["height"], 1, 32768)
+    integer(monitor["transform"], 0, 7)
+    if type(monitor["scale"]) not in (int, float) or not math.isfinite(monitor["scale"]) or not 0.25 <= monitor["scale"] <= 8:
+        raise LayoutError("Invalid monitor scale.")
+    if not isinstance(monitor["reserved"], list) or len(monitor["reserved"]) != 4:
+        raise LayoutError("Invalid monitor reserved area.")
+    for number in monitor["reserved"]: integer(number, 0, 32768)
+    usable(monitor)
+
+
+def validate_layouts(value):
+    if not isinstance(value, dict) or set(value) != {"version", "layouts"} or value["version"] != 1 or type(value["version"]) is not int:
+        raise LayoutError("Unsupported saved-arrangement state.")
+    layouts = value["layouts"]
+    if not isinstance(layouts, dict) or len(layouts) > MAX_LAYOUTS:
+        raise LayoutError("Too many saved arrangements.")
+    names = set()
+    for name, layout in layouts.items():
+        if layout_name(name) != name or name.casefold() in names: raise LayoutError("Duplicate or invalid arrangement name.")
+        names.add(name.casefold())
+        if not isinstance(layout, dict) or set(layout) != {"saved_at", "slots"}: raise LayoutError("Invalid arrangement fields.")
+        integer(layout["saved_at"], 0, 2**53 - 1)
+        if not isinstance(layout["slots"], list) or not 1 <= len(layout["slots"]) <= MAX_WINDOWS: raise LayoutError("Invalid slot count.")
+        keys, ids = set(), set()
+        for slot in layout["slots"]:
+            if not isinstance(slot, dict) or set(slot) != {"class", "slot", "rect", "identity"}: raise LayoutError("Invalid slot fields.")
+            text_value(slot["class"]); integer(slot["slot"], 1, MAX_WINDOWS); normalized_rectangle(slot["rect"]); identity(slot["identity"])
+            key = (slot["class"], slot["slot"]); wid = (slot["identity"]["session"], slot["identity"]["stable_id"])
+            if slot["class"] != slot["identity"]["class"] or key in keys or wid in ids: raise LayoutError("Duplicate or inconsistent window slot.")
+            keys.add(key); ids.add(wid)
+    return value
+
+
+class Store:
+    def __init__(self, directory=None):
+        base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+        self.directory = Path(directory) if directory else base / "xhr1s-desktop/saved-layouts"
+
+    def _directory(self):
+        if not self.directory.is_absolute():
+            raise LayoutError("Saved-arrangement storage must use an absolute path.")
+        for component in reversed((self.directory, *self.directory.parents)):
+            try: info = component.lstat()
+            except FileNotFoundError:
+                component.mkdir(mode=0o700)
+                info = component.lstat()
+            writable = info.st_mode & 0o022
+            root_sticky = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                    or writable and not root_sticky):
+                raise LayoutError("Saved-arrangement storage has an unsafe parent directory.")
+        info = self.directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LayoutError("Saved-arrangement storage must be a private directory owned by you.")
+
+    @contextmanager
+    def locked(self):
+        self._directory()
+        fd = os.open(self.directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            self._check_file(fd)
+            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error: raise LayoutError("Another saved-arrangement operation is in progress.") from error
+            yield
+        finally: os.close(fd)
+
+    @staticmethod
+    def _check_file(fd):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise LayoutError("Saved-arrangement files must be private regular files owned by you.")
+
+    def read(self, name, default):
+        self._directory()
+        try: fd = os.open(self.directory / name, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError: return default
+        try:
+            self._check_file(fd)
+            with os.fdopen(fd, "rb", closefd=False) as stream: data = stream.read(MAX_BYTES + 1)
+        finally: os.close(fd)
+        if len(data) > MAX_BYTES: raise LayoutError("Saved-arrangement state is too large.")
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result: raise LayoutError("Duplicate saved-state field.")
+                result[key] = value
+            return result
+        try: return json.loads(data, object_pairs_hook=unique, parse_constant=lambda _x: (_ for _ in ()).throw(ValueError("nonfinite")))
+        except (ValueError, UnicodeError, RecursionError) as error: raise LayoutError("Saved-arrangement state cannot be parsed.") from error
+
+    def write(self, name, value):
+        self._directory()
+        data = (json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False, indent=2) + "\n").encode()
+        if len(data) > MAX_BYTES: raise LayoutError("Saved-arrangement state exceeds its bound.")
+        fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "wb") as stream: stream.write(data); stream.flush(); os.fsync(stream.fileno())
+            os.replace(temporary, self.directory / name)
+            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try: os.fsync(directory_fd)
+            finally: os.close(directory_fd)
+        finally:
+            try: os.unlink(temporary)
+            except FileNotFoundError: pass
+
+    def layouts(self):
+        return validate_layouts(self.read("layouts.json", {"version": 1, "layouts": {}}))
+
+
+def mutation_code(entry, expected, target):
+    """Every mutation has an explicit captured userdata target and fresh guards."""
+    saved, monitor = identity(entry["identity"]), entry["monitor"]
+    validate_monitor(monitor); rectangle(expected); rectangle(target)
+    integer(entry["workspace"], 1, 2**31 - 1)
+    reserved = monitor["reserved"]
+    return f'''(function()
+    local ws=hl.get_active_workspace()
+    if not ws or ws.special or ws.id~={entry['workspace']} or not ws.monitor then return "SKIPPED" end
+    local m=ws.monitor
+    local function monitor_ok()
+        local r=m.reserved
+        return m.id=={monitor['id']} and m.name=={lua_string(monitor['name'])}
+            and m.x=={monitor['x']} and m.y=={monitor['y']} and m.width=={monitor['width']} and m.height=={monitor['height']}
+            and m.scale=={monitor['scale']} and m.transform=={monitor['transform']}
+            and math.ceil(r.left or 0)=={reserved[0]} and math.ceil(r.top or 0)=={reserved[1]}
+            and math.ceil(r.right or 0)=={reserved[2]} and math.ceil(r.bottom or 0)=={reserved[3]}
+            and not m.active_special_workspace
+    end
+    if not monitor_ok() then return "SKIPPED" end
+    local w=nil
+    for _,candidate in ipairs(hl.get_workspace_windows(ws)) do
+        if candidate.stable_id=={saved['stable_id']} then w=candidate; break end
+    end
+    local function allowed()
+        local active=hl.get_active_workspace()
+        return w and active and active.id=={entry['workspace']} and monitor_ok()
+            and w.stable_id=={saved['stable_id']} and w.pid=={saved['pid']}
+            and w.class=={lua_string(saved['class'])} and w.initial_class=={lua_string(saved['initial_class'])}
+            and w.workspace and w.workspace.id=={entry['workspace']} and w.monitor and w.monitor.id=={monitor['id']}
+            and w.mapped and w.floating and not w.hidden and not w.pinned and not w.group and not w.swallowing
+            and w.fullscreen==0 and w.fullscreen_client==0
+    end
+    if not allowed() then return "SKIPPED" end
+    if w.at.x~={expected[0]} or w.at.y~={expected[1]} or w.size.x~={expected[2]} or w.size.y~={expected[3]} then return "SKIPPED" end
+    local ok=pcall(function()
+        local resized=hl.dispatch(hl.dsp.window.resize({{x={target[2]},y={target[3]},relative=false,window=w}}))
+        if type(resized)~="table" or resized.ok~=true or not allowed() then error("guarded resize failed") end
+        local moved=hl.dispatch(hl.dsp.window.move({{x={target[0]},y={target[1]},relative=false,window=w}}))
+        if type(moved)~="table" or moved.ok~=true then error("guarded move failed") end
+    end)
+    return table.concat({{ok and "APPLIED" or "FAILED",w.at.x,w.at.y,w.size.x,w.size.y}},"|")
+end)()'''
+
+
+UNDO_STATUSES = {"pending", "attempted", "applied", "partial", "failed", "uncertain", "skipped", "undoing", "undone", "undo_skipped"}
+
+
+def validate_undo(record):
+    if record is None: return None
+    if (not isinstance(record, dict) or set(record) != {"version", "id", "session", "workspace", "created_at", "state", "entries"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or not isinstance(record["id"], str) or len(record["id"]) != 32 or any(c not in "0123456789abcdef" for c in record["id"])
+            or record["state"] not in ("applying", "complete", "partial", "undoing", "undone")):
+        raise LayoutError("Unsupported Undo record; it was left unchanged.")
+    integer(record["workspace"], 1, 2**31 - 1); integer(record["created_at"], 0, 2**53 - 1)
+    if not isinstance(record["entries"], list) or not 1 <= len(record["entries"]) <= MAX_WINDOWS:
+        raise LayoutError("Invalid Undo window count.")
+    seen = set()
+    for entry in record["entries"]:
+        if not isinstance(entry, dict) or set(entry) != {"identity", "workspace", "monitor", "before", "target", "slot", "status", "after", "undo_attempt"}:
+            raise LayoutError("Invalid Undo entry fields.")
+        identity(entry["identity"]); validate_monitor(entry["monitor"]); rectangle(entry["before"]); rectangle(entry["target"])
+        integer(entry["slot"], 1, MAX_WINDOWS)
+        if entry["after"] is not None: rectangle(entry["after"])
+        attempt = entry["undo_attempt"]
+        if attempt is not None:
+            if not isinstance(attempt, dict) or set(attempt) != {"expected", "after"}:
+                raise LayoutError("Invalid Undo attempt.")
+            rectangle(attempt["expected"])
+            if attempt["after"] is not None: rectangle(attempt["after"])
+        if (entry["workspace"] != record["workspace"] or entry["identity"]["session"] != record["session"]
+                or not isinstance(entry["status"], str) or entry["status"] not in UNDO_STATUSES or entry["identity"]["stable_id"] in seen):
+            raise LayoutError("Inconsistent Undo binding.")
+        seen.add(entry["identity"]["stable_id"])
+    return record
+
+
+def current_workspace(ipc, captured=None):
+    current = ipc.snapshot()
+    if captured and (current["session"] != captured["session"] or current["workspace"] != captured["workspace"]):
+        raise LayoutError("The workspace changed while the menu was open. Open saved layouts again.")
+    return current
+
+
+def uncertain_rectangles(entry):
+    return transition_rectangles(entry["before"], entry["target"])
+
+
+def transition_rectangles(before, target):
+    # Floating resize is centered before the absolute move. CBox rounding can
+    # choose either adjacent pixel at a half-pixel boundary, including negatives.
+    x = before[0] - (target[2] - before[2]) / 2
+    y = before[1] - (target[3] - before[3]) / 2
+    return [before, target] + [[cx, cy, target[2], target[3]]
+                             for cx in {math.floor(x), math.ceil(x)}
+                             for cy in {math.floor(y), math.ceil(y)}]
+
+
+class Layouts:
+    def __init__(self, store=None, ipc=None):
+        self.store, self.ipc = store or Store(), ipc or IPC()
+
+    def save(self, name, replace=False, captured=None):
+        name = layout_name(name)
+        snapshot = current_workspace(self.ipc, captured)
+        saved = capture(snapshot)
+        with self.store.locked():
+            state = self.store.layouts()
+            duplicate = next((old for old in state["layouts"] if old.casefold() == name.casefold()), None)
+            if duplicate is not None and not replace:
+                raise LayoutError("That layout name already exists; choose a different name or explicitly replace it.")
+            if duplicate is not None: del state["layouts"][duplicate]
+            state["layouts"][name] = saved
+            validate_layouts(state); self.store.write("layouts.json", state)
+        return {"name": name, "saved": len(saved["slots"]), "workspace": snapshot["workspace"]}
+
+    def list(self):
+        state = self.store.layouts()
+        return [{"name": name, "windows": len(layout["slots"])} for name, layout in sorted(state["layouts"].items(), key=lambda pair: pair[0].casefold())]
+
+    def _layout(self, name):
+        name = layout_name(name)
+        state = self.store.layouts()
+        if name not in state["layouts"]: raise LayoutError("No saved layout has that name.")
+        return state["layouts"][name]
+
+    def preview(self, name, captured=None):
+        result = preview(self._layout(name), current_workspace(self.ipc, captured))
+        return {"name": name, "workspace": result["workspace"], "matched": len(result["targets"]),
+                "skipped": result["skipped"], "windows": [{"class": item["identity"]["class"], "slot": item["slot"], "target": item["target"]} for item in result["targets"]]}
+
+    def apply(self, name, captured=None):
+        with self.store.locked():
+            snapshot = current_workspace(self.ipc, captured)
+            plan = preview(self._layout(name), snapshot)
+            entries = [entry for entry in plan["targets"] if entry["before"] != entry["target"]]
+            if not entries:
+                return {"name": name, "matched": len(plan["targets"]), "restored": 0, "unchanged": len(plan["targets"]), "skipped": len(plan["skipped"]), "partial": 0}
+            undo = {"version": 1, "id": os.urandom(16).hex(), "session": snapshot["session"], "workspace": snapshot["workspace"],
+                    "created_at": int(time.time()), "state": "applying", "entries": entries}
+            validate_undo(undo)
+            self.store.write("undo.json", undo)
+            for entry in entries:
+                # The potential partial mutation is durable before IPC is sent.
+                entry["status"] = "attempted"
+                self.store.write("undo.json", undo)
+                try: response = self.ipc.place(entry, entry["before"], entry["target"])
+                except LayoutError:
+                    entry["status"] = "uncertain"
+                    undo["state"] = "partial"
+                    self.store.write("undo.json", undo)
+                    break
+                entry.update(response)
+                self.store.write("undo.json", undo)
+                if entry["status"] == "failed": break
+            undo["state"] = "complete" if all(entry["status"] == "applied" for entry in entries) else "partial"
+            self.store.write("undo.json", undo)
+            return {"name": name, "matched": len(plan["targets"]), "restored": sum(e["status"] == "applied" for e in entries),
+                    "unchanged": len(plan["targets"]) - len(entries), "skipped": len(plan["skipped"]) + sum(e["status"] in ("pending", "skipped") for e in entries),
+                    "partial": sum(e["status"] in ("partial", "failed", "uncertain", "attempted") for e in entries), "undo_available": True}
+
+    def undo(self, captured=None):
+        with self.store.locked():
+            record = validate_undo(self.store.read("undo.json", None))
+            if record is None or record["state"] == "undone": raise LayoutError("There is no recent restore to undo.")
+            snapshot = current_workspace(self.ipc, captured)
+            if snapshot["session"] != record["session"]: raise LayoutError("Undo belongs to an earlier desktop session; no windows were changed.")
+            if snapshot["workspace"] != record["workspace"]: raise LayoutError("Return to the workspace where the layout was restored before using Undo.")
+            record["state"] = "undoing"; self.store.write("undo.json", record)
+            restored, skipped = 0, 0
+            for entry in record["entries"]:
+                if entry["status"] in ("pending", "skipped", "undone"): continue
+                current = current_workspace(self.ipc, snapshot)
+                matches = [w for w in current["windows"] if exact_match(entry["identity"], w, current)]
+                attempt = entry["undo_attempt"]
+                if attempt is not None:
+                    candidates = ([attempt["after"]] if attempt["after"] is not None
+                                  else transition_rectangles(attempt["expected"], entry["before"]))
+                else:
+                    candidates = [entry["after"]] if entry["after"] is not None else uncertain_rectangles(entry)
+                # A previous reverse request may have completed despite a lost
+                # reply. The original rectangle never needs another mutation.
+                candidates = candidates + [entry["before"]]
+                if (len(matches) != 1 or not eligible(matches[0], current) or current["monitor"] != entry["monitor"]
+                        or matches[0]["rect"] not in candidates):
+                    entry["status"] = "undo_skipped"; skipped += 1
+                    self.store.write("undo.json", record); continue
+                current_rect = list(matches[0]["rect"])
+                if current_rect == entry["before"]:
+                    entry["status"] = "undone"; restored += 1
+                    self.store.write("undo.json", record); continue
+                entry["undo_attempt"] = {"expected": current_rect, "after": None}
+                entry["status"] = "undoing"; self.store.write("undo.json", record)
+                try: response = self.ipc.place(entry, current_rect, entry["before"])
+                except LayoutError:
+                    skipped += 1
+                    self.store.write("undo.json", record)
+                    break
+                entry["undo_attempt"]["after"] = response["after"]
+                if response["status"] == "applied": entry["status"] = "undone"; restored += 1
+                else: entry["status"] = "undo_skipped"; skipped += 1
+                self.store.write("undo.json", record)
+            record["state"] = "undone" if all(e["status"] in ("pending", "skipped", "undone") for e in record["entries"]) else "partial"
+            self.store.write("undo.json", record)
+            return {"restored": restored, "skipped": skipped, "complete": record["state"] == "undone"}
+
+    def delete(self, name):
+        name = layout_name(name)
+        with self.store.locked():
+            state = self.store.layouts()
+            if name not in state["layouts"]: raise LayoutError("No saved layout has that name.")
+            del state["layouts"][name]
+            self.store.write("layouts.json", state)
+        return {"deleted": name}
+
+
+def choose(prompt, choices=None, *, glyph=LAYOUT_GLYPH, verb=None, placeholder=None, icons=False):
+    """Ask on the palette: the chosen row (CHOICES, which the answer must be one of) or, with no
+    choices, the typed text; None when cancelled. glyph is the menu's header glyph and icons gives
+    each row its action's glyph (the layouts' own names have none). verb is what Enter does on
+    every row: a text prompt's, or a list whose rows all do the same (Preview); a menu whose rows
+    differ keeps "Choose" (a confirmation's Cancel row must never read like its action).
+    placeholder belongs to a text prompt."""
+    arguments = [GOOSE_PICK, "--dmenu", "--prompt", prompt, "--goose-icon=" + glyph]
+    if verb: arguments.append("--goose-verb=" + verb)
+    if choices is None:
+        rows = []
+        if placeholder: arguments.append("--placeholder=" + placeholder)
+    else:
+        # What is typed means nothing here: the answer is one of the rows.
+        arguments.append("--only-match")
+        rows = [label + "\0icon\x1f" + ACTION_GLYPHS[label] for label in choices] if icons else list(choices)
+    try: result = subprocess.run(arguments, input="".join(row + "\n" for row in rows), text=True, capture_output=True, check=False)
+    except OSError as error: raise LayoutError("The menu is unavailable; use desktop-layouts from a terminal.") from error
+    if result.returncode in {1, 2, -15}: return None
+    if result.returncode: raise LayoutError("The saved-layout menu could not open.")
+    answer = result.stdout.strip()
+    if not answer: return None
+    if choices is not None and answer not in choices: return None
+    return answer
+
+
+def notify(message, failure=False):
+    try: subprocess.run(["notify-send", "--app-name=Saved layouts", "Saved layouts" if not failure else "Saved layouts need attention", message], check=False, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired): pass
+
+
+def summary(result):
+    if isinstance(result, list): return "\n".join(f"{item['name']} — {item['windows']} windows" for item in result) or "No saved layouts yet."
+    if "saved" in result: return f"Saved {result['name']}: {result['saved']} floating windows."
+    if "deleted" in result: return f"Deleted {result['deleted']}."
+    if "windows" in result: return f"{result['matched']} windows can be matched; {len(result['skipped'])} will be skipped."
+    return f"Restored {result.get('restored', 0)} windows; {result.get('skipped', 0)} skipped." + (" Some windows could not be fully restored; Undo was retained." if result.get("partial") else "")
+
+
+def menu(layouts):
+    captured = layouts.ipc.snapshot()
+    action = choose("Saved layouts: ", ["Save layout", "Preview layout", "Restore layout", "Undo last restore", "Delete layout"], icons=True)
+    if action is None: return None
+    if action == "Save layout":
+        name = choose("Save layout: ", verb="Save", placeholder="Layout name…")
+        if name is None: return None
+        name = layout_name(name)
+        exists = any(item["name"].casefold() == name.casefold() for item in layouts.list())
+        # Cancel comes first: the row under the cursor when it opens (Enter at once) must not be the destructive one.
+        if exists and choose("Replace this saved layout? ", ["Cancel", "Replace layout"], icons=True) != "Replace layout": return None
+        result = layouts.save(name, replace=exists, captured=captured)
+    elif action == "Undo last restore": result = layouts.undo(captured)
+    else:
+        names = [item["name"] for item in layouts.list()]
+        if not names: raise LayoutError("No saved layouts yet. Arrange normal floating windows, then choose Save layout.")
+        # The layout is chosen for an action: its name is the list's title and its glyph the header's,
+        # down to its confirmation. Enter previews at once; the other two ask first.
+        name = choose(action + ": ", names, glyph=ACTION_GLYPHS[action], verb="Preview" if action == "Preview layout" else None)
+        if name is None: return None
+        if action == "Delete layout":
+            if choose("Delete this saved layout? ", ["Cancel", "Delete layout"], glyph=ACTION_GLYPHS[action], icons=True) != "Delete layout": return None
+            result = layouts.delete(name)
+        elif action == "Preview layout": result = layouts.preview(name, captured)
+        else:
+            plan = layouts.preview(name, captured)
+            if not plan["matched"]: raise LayoutError(summary(plan) + " Existing windows will be left alone.")
+            if choose(f"Restore {plan['matched']} windows; skip {len(plan['skipped'])}? ", ["Cancel", "Restore layout"], glyph=ACTION_GLYPHS[action], icons=True) != "Restore layout": return None
+            result = layouts.apply(name, captured)
+    notify(summary(result))
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--notify-errors", action="store_true")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    for operation in ("save", "preview", "apply", "delete"):
+        sub = commands.add_parser(operation); sub.add_argument("name"); sub.add_argument("--json", action="store_true")
+        if operation == "save": sub.add_argument("--replace", action="store_true")
+    for operation in ("list", "undo", "menu"):
+        sub = commands.add_parser(operation); sub.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    layouts = Layouts()
+    try:
+        if args.operation == "save": result = layouts.save(args.name, args.replace)
+        elif args.operation == "list": result = layouts.list()
+        elif args.operation == "preview": result = layouts.preview(args.name)
+        elif args.operation == "apply": result = layouts.apply(args.name)
+        elif args.operation == "undo": result = layouts.undo()
+        elif args.operation == "delete": result = layouts.delete(args.name)
+        else: result = menu(layouts)
+        if result is not None: print(json.dumps(result, ensure_ascii=False, sort_keys=True) if args.json else summary(result))
+        return 0
+    except (LayoutError, OSError) as error:
+        message = str(error) if isinstance(error, LayoutError) else "Saved-layout storage or desktop communication failed; any Undo record was preserved."
+        if args.notify_errors: notify(message, True)
+        print(message, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

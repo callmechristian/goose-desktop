@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "icons": {
+    "google-gemini": {
+      "path": "icons/arcticons/google-gemini.svg",
+      "sha256": "239bfe99c1d2f19f91a69051c2df2c2ed038edc8fdae9b703112ae262876b57c",
+      "license": "CC-BY-SA-4.0"
+    },
+    "okular": {
+      "path": "icons/arcticons/okular.svg",
+      "sha256": "f590bcb6d95a5f8dff4eb7cb1094420a8bcb955c3cb9c1d19e87d17749d2fe1b",
+      "license": "CC-BY-SA-4.0"
+    },
+    "bitwarden": {
+      "path": "icons/arcticons/bitwarden.svg",
+      "sha256": "de21b78b8efb23f1c2b4092a628eafb62463a2dfcd9d28e1d5bc82c5033e14ce",
+      "license": "CC-BY-SA-4.0"
+    },
+    "blender": {
+      "path": "icons/arcticons/blender.svg",
+      "sha256": "7e84deabcfeffb7880423f80e73c40551d444387327472e1edc203bfd24d5f39",
+      "license": "CC-BY-SA-4.0"
+    },
+    "steam": {
+      "path": "icons/arcticons/steam.svg",
+      "sha256": "e888387c8f58504ec38577db8ac4f9c00b28d645b2eb0311991b9c0f34b9843e",
+      "license": "CC-BY-SA-4.0"
+    },
+    "vlc": {
+      "path": "icons/arcticons/vlc.svg",
+      "sha256": "92ad175429a38e9bbd9b3a230634e19bf7c2c758800b92b3da6579188f801dcc",
+      "license": "CC-BY-SA-4.0"
+    },
+    "whatsapp": {
+      "path": "icons/arcticons/whatsapp.svg",
+      "sha256": "d8dda2a0c09f0fec08030634799b494f72afe112b2fff9f90632eac36a56099f",
+      "license": "CC-BY-SA-4.0"
+    },
+    "warframe": {
+      "path": "icons/arcticons/warframe.svg",
+      "sha256": "fad96fec753a89b4bb5f97b999f8018095e3979ef97ffc235ee4a7f3173f3df5",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-desktop": {
+      "path": "icons/arcticons/goose-folder-desktop.svg",
+      "sha256": "93f403182eee047a407b8ed1713671e2762b21134e09239a34d3b5ce290560d9",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-documents": {
+      "path": "icons/arcticons/goose-folder-documents.svg",
+      "sha256": "d18258a1015c298a13a6d7c753275e298a2fc0c4dfce1822e8199fdf5b45ff71",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-download": {
+      "path": "icons/arcticons/goose-folder-download.svg",
+      "sha256": "9e08c026191606e18cce1203c83948f8c6912442adc92ce23ddfba4d4f8a073f",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-home": {
+      "path": "icons/arcticons/goose-folder-home.svg",
+      "sha256": "276e72f92fb037ad5e40384c063a6303334e99fbe6a3c8d6723fa393273ca89d",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-music": {
+      "path": "icons/arcticons/goose-folder-music.svg",
+      "sha256": "4d2ea70cb352d18ca5cf1867eb3976a788c14e845540f4300e8830afebeb747f",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-pictures": {
+      "path": "icons/arcticons/goose-folder-pictures.svg",
+      "sha256": "53f51fd325de8334663a35c2439c7e1d5831285fcc8885b48459ee2ce4b0664c",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-publicshare": {
+      "path": "icons/arcticons/goose-folder-publicshare.svg",
+      "sha256": "3ccfcf57951c3281f9915015e38c0ff7c59c92f8faa6d5bffbc557acf51947d8",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-projects": {
+      "path": "icons/arcticons/goose-folder-projects.svg",
+      "sha256": "750f901737a72697e2e2bd49cb0b293a8bd78869ce5969f8e4de1d73e8d90bac",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-videos": {
+      "path": "icons/arcticons/goose-folder-videos.svg",
+      "sha256": "85f51e670c105ff228d23999d52096d0ca0568f82ba77c83b9c0313df8af2c4b",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-notes": {
+      "path": "icons/arcticons/goose-folder-notes.svg",
+      "sha256": "34817bf51d160dfa5efa086bde8bb55cce2c9dfa315f639bc30d28a680e3ed96",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-records": {
+      "path": "icons/arcticons/goose-folder-records.svg",
+      "sha256": "2c3e1e306dda1cdc1ff174313577a6cde1dc42cdb9ce9dfbc9bf498c706f6b2d",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose-folder-archive": {
+      "path": "icons/arcticons/goose-folder-archive.svg",
+      "sha256": "66d2604ea9d4fc8be6a99dbc1b62fa860aec6f50322a3b23dd37ba81a2b72c71",
+      "license": "CC-BY-SA-4.0"
+    },
+    "goose": {
+      "path": "icons/goose/goose.svg",
+      "sha256": "fa411a876e61135b0c4a10f418e31e16203aee33eba45e01f34d6b47fbee7c8a",
+      "license": "LicenseRef-GoOSe"
+    },
+    "goose-eject": {
+      "path": "icons/arcticons/goose-eject.svg",
+      "sha256": "2d0afa87b51c999565dd9fe01b4f6a6a20c6031aae4b701d9297d4a87b26241c",
+      "license": "CC-BY-SA-4.0"
+    },
+    "gaggle": {
+      "path": "icons/goose/gaggle.svg",
+      "sha256": "651cec8226b0f13d95f9387818bfa4a4de014e6a4f30b1f6844c91c7ca4d26b7",
+      "license": "LicenseRef-GoOSe"
+    }
+  },
+  "notice": {
+    "path": "icons/arcticons/NOTICE.md",
+    "sha256": "cb6be13f86785489a5a5e8a5e196b7237df66e1ebfb6cebf1d2d92f9a8558c7f"
+  },
+  "aliases": {
+    "org.kde.okular": "okular",
+    "okularApplication_pdf": "okular",
+    "chrome-gdfaincndogidkdcdkhapmbffkckdkhn-Default": "google-gemini",
+    "chrome-gdfaincndogidkdcdkhapmbffkckdkhn-default": "google-gemini",
+    "blender-local": "blender",
+    "chrome-hnpfjngllnobngcgfapefoaidbinmjnm-Default": "whatsapp",
+    "chrome-hnpfjngllnobngcgfapefoaidbinmjnm-default": "whatsapp",
+    "steam_icon_230410": "warframe",
+    "folder-desktop": "goose-folder-desktop",
+    "user-desktop": "goose-folder-desktop",
+    "folder-documents": "goose-folder-documents",
+    "folder-download": "goose-folder-download",
+    "folder-downloads": "goose-folder-download",
+    "folder-home": "goose-folder-home",
+    "user-home": "goose-folder-home",
+    "folder-music": "goose-folder-music",
+    "folder-picture": "goose-folder-pictures",
+    "folder-pictures": "goose-folder-pictures",
+    "folder-photo": "goose-folder-pictures",
+    "folder-photos": "goose-folder-pictures",
+    "folder-public": "goose-folder-publicshare",
+    "folder-publicshare": "goose-folder-publicshare",
+    "folder-projects": "goose-folder-projects",
+    "folder-development": "goose-folder-projects",
+    "folder-goose-projects": "goose-folder-projects",
+    "projects": "goose-folder-projects",
+    "xhr1s-projects": "goose-folder-projects",
+    "folder-video": "goose-folder-videos",
+    "folder-videos": "goose-folder-videos",
+    "user-desktop-symbolic": "goose-folder-desktop",
+    "folder-documents-symbolic": "goose-folder-documents",
+    "folder-download-symbolic": "goose-folder-download",
+    "user-home-symbolic": "goose-folder-home",
+    "folder-music-symbolic": "goose-folder-music",
+    "folder-pictures-symbolic": "goose-folder-pictures",
+    "folder-publicshare-symbolic": "goose-folder-publicshare",
+    "folder-videos-symbolic": "goose-folder-videos",
+    "folder-notes": "goose-folder-notes",
+    "folder-records": "goose-folder-records",
+    "folder-archive": "goose-folder-archive",
+    "go-home": "goose-folder-home",
+    "goose-mark": "goose",
+    "gosse": "goose",
+    "nest": "goose",
+    "media-eject": "goose-eject",
+    "media-eject-symbolic": "goose-eject",
+    "player-eject": "goose-eject",
+    "player_eject": "goose-eject",
+    "nemo-eject": "goose-eject",
+    "udiskie-eject": "goose-eject",
+    "notification-device-eject": "goose-eject"
+  },
+  "apps": {
+    "org.kde.okular": "okular",
+    "okularapplication_pdf": "okular",
+    "chrome-gdfaincndogidkdcdkhapmbffkckdkhn-default": "google-gemini",
+    "crx_gdfaincndogidkdcdkhapmbffkckdkhn": "google-gemini",
+    "bitwarden": "bitwarden",
+    "blender": "blender",
+    "blender-local": "blender",
+    "steam": "steam",
+    "vlc": "vlc",
+    "chrome-hnpfjngllnobngcgfapefoaidbinmjnm-default": "whatsapp",
+    "crx_hnpfjngllnobngcgfapefoaidbinmjnm": "whatsapp",
+    "warframe": "warframe",
+    "steam_app_230410": "warframe",
+    "folder-projects": "goose-folder-projects",
+    "folder-development": "goose-folder-projects",
+    "folder-goose-projects": "goose-folder-projects",
+    "projects": "goose-folder-projects",
+    "xhr1s-projects": "goose-folder-projects",
+    "desktop-commands": "goose",
+    "desktop-command-menu": "goose",
+    "gaggle": "gaggle",
+    "local.gaggle": "gaggle"
+  }
+}

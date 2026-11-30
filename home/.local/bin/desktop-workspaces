@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Durable names for numeric Hyprland workspaces; Python standard library only."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+MAX_ID = 999
+MAX_LABEL = 80
+MAX_STATE_BYTES = 512 * 1024
+ID_ERROR = f"Workspace ID must be an integer from 1 to {MAX_ID}."
+SWAP_ENTRY = "Swap numbers…"
+# A named workspace reads "3 — Study": the palette shows the number and, muted after it, the name.
+NAME_SEPARATOR = " — "
+# The menus open on the resident palette (goose-pick; fuzzel itself when it is not running). A
+# workspace is `layers` everywhere on the desktop (goose-style DESIGN, entity glyphs); the row that
+# opens the swap menu is an action, so it has a glyph of its own, and so do the menus of an action
+# (swap, and rename's `pencil`, as in Super+Space and Settings).
+GOOSE_PICK = "/home/xhr1s/.local/bin/goose-pick"
+WORKSPACE_GLYPH = "layers"
+SWAP_GLYPH = "repeat"
+RENAME_GLYPH = "pencil"
+ACTIVE_ID = "(function() local w = hl.get_active_workspace(); return w and w.id or 0 end)()"
+LIVE_IDS = """(function()
+    local ids = {}
+    for _, w in ipairs(hl.get_workspaces()) do
+        if w.id > 0 and w.id <= 999 then ids[#ids + 1] = tostring(w.id) end
+    end
+    return table.concat(ids, "\\n")
+end)()"""
+
+
+class WorkspaceError(Exception):
+    pass
+
+
+class SwapPartial(WorkspaceError):
+    """The workspaces were renumbered but a later step failed: the saved names must stay."""
+
+
+def workspace_id(value):
+    if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]{0,2}", str(value)):
+        raise WorkspaceError(ID_ERROR)
+    return int(value)
+
+
+def label(value):
+    if not isinstance(value, str):
+        raise WorkspaceError("A workspace name must be text.")
+    # Reject controls before trimming, including line separators and bidi controls.
+    if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in value):
+        raise WorkspaceError("Workspace names cannot contain control characters or line breaks.")
+    value = unicodedata.normalize("NFC", value.strip())
+    if not 1 <= len(value) <= MAX_LABEL:
+        raise WorkspaceError(f"Workspace names must contain 1–{MAX_LABEL} characters; use clear to remove a name.")
+    if value.isdecimal():
+        raise WorkspaceError("Use a name containing a non-numeric character; numbers select workspace IDs.")
+    return value
+
+
+def lua_string(value):
+    """Encode every UTF-8 byte as a fixed-width Lua decimal escape."""
+    return '"' + "".join(f"\\{byte:03d}" for byte in value.encode("utf-8")) + '"'
+
+
+def validate_state(raw):
+    if not isinstance(raw, dict) or set(raw) != {"version", "workspaces"} or type(raw["version"]) is not int or raw["version"] != 1:
+        raise WorkspaceError("Unsupported workspace state format; state was not modified.")
+    values = raw["workspaces"]
+    if not isinstance(values, dict) or len(values) > MAX_ID:
+        raise WorkspaceError("Invalid workspace state; state was not modified.")
+    result = {}
+    seen = set()
+    for key, value in values.items():
+        number = workspace_id(key)
+        name = None if value is None else label(value)
+        if name is not None:
+            if name != value or name.casefold() in seen:
+                raise WorkspaceError("Workspace state has duplicate or unnormalized names; state was not modified.")
+            seen.add(name.casefold())
+        result[number] = name
+    return result
+
+
+def no_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise WorkspaceError("Workspace state contains duplicate JSON keys; state was not modified.")
+        result[key] = value
+    return result
+
+
+def read_state(path):
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_STATE_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    if len(data) > MAX_STATE_BYTES:
+        raise WorkspaceError("Workspace state is too large; state was not modified.")
+    try:
+        return validate_state(json.loads(data, object_pairs_hook=no_duplicate_json_keys))
+    except (ValueError, UnicodeError) as exc:
+        raise WorkspaceError("Cannot parse workspace state; state was not modified.") from exc
+
+
+def swap_state(values, first, second):
+    """Names travel with their workspaces. An unnamed workspace takes no entry, so its
+    number's entry is dropped rather than kept as a stale label; a cleared (null) entry
+    moves like a name, because it still resets the live label."""
+    result = {k: v for k, v in values.items() if k not in (first, second)}
+    if second in values:
+        result[first] = values[second]
+    if first in values:
+        result[second] = values[first]
+    return result
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent.stat().st_uid != os.getuid():
+        raise WorkspaceError(f"Refusing to write to a directory not owned by this user: {path.parent}")
+    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def state_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.parent.stat().st_uid != os.getuid():
+        raise WorkspaceError("Workspace state directory must be owned by this user.")
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.fstat(descriptor).st_uid != os.getuid():
+            raise WorkspaceError("Workspace lock must be owned by this user.")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WorkspaceError("Another workspace update is in progress; try again.") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def render_lua(values):
+    rows = ["-- Generated by desktop-workspaces; edit names with its rename/clear commands.",
+            "-- Numeric selectors preserve Super+digits and global workspace IDs.",
+            "do", "    local function apply_workspace_names()",
+            "        local fallback_monitor = hl.get_active_monitor()",
+            "        if not fallback_monitor then return end",
+            "        local locations = {}"]
+    for number, name in sorted(values.items()):
+        if name is not None:
+            rows += [f"        do local workspace = hl.get_workspace({number})",
+                     f"            locations[{number}] = (workspace and workspace.monitor) or fallback_monitor end"]
+    rows += [
+            "        local previous = rawget(_G, '__desktop_workspace_rules') or {}",
+            "        for _, rule in pairs(previous) do rule:set_enabled(false) end",
+            "        local rules = {}", "        _G.__desktop_workspace_rules = rules"]
+    for number, name in sorted(values.items()):
+        chosen = str(number) if name is None else name
+        monitor_field = "" if name is None else f"monitor = locations[{number}].name, "
+        rows += ["        do", f"            local workspace = hl.get_workspace({number})",
+                 f"            rules[{number}] = hl.workspace_rule({{ workspace = \"{number}\", {monitor_field}persistent = {'false' if name is None else 'true'}, default_name = {lua_string(chosen)} }})",
+                 "            if workspace then",
+                 f"                hl.dispatch(hl.dsp.workspace.rename({{ workspace = {number}, name = {lua_string(chosen)} }}))",
+                 "            end", "        end"]
+    rows += ["        if rawget(_G, 'desktop_docking') then desktop_docking:refresh_rules() end",
+             "    end", "    if hl.get_active_monitor() then", "        apply_workspace_names()",
+             "    else", "        hl.on('hyprland.start', apply_workspace_names)", "    end", "end", ""]
+    return "\n".join(rows)
+
+
+# Renumbering is Hyprland's own hl.dsp.workspace.change_id: the workspace keeps its windows,
+# layout, fullscreen state and screen, so nothing moves, focus stays put and a game on either
+# workspace is not touched. It refuses a taken id, hence the spare one for a real swap. A free
+# number is opened empty on the same screen first, so shells that follow create/destroy events
+# (the dock) see an ordinary pair of them instead of an id that vanishes. A minimized window is on
+# no numbered workspace but remembers its own by number (window-minimize.lua), so those numbers
+# are exchanged too, also for a workspace that is not open (its windows are all minimized).
+# All of it runs in ONE evaluation: every rename or rule change schedules a refresh that pulls
+# persistent (named) workspaces to the screen their rule names, so ids, docking preferences,
+# names and rules must already agree when it runs. No "--" comments or "/" in the text: the
+# request is one line of hyprctl, and the answer is "ok ...", "dry ...", "refused ..." or
+# "partial ..." (renumbered, but a later step failed).
+SWAP_LUA = """(function(req)
+    local a, b, names = req.a, req.b, req.names
+    local first, second = hl.get_workspace(a), hl.get_workspace(b)
+    local function numbered(ws) return not ws or (not ws.special and ws.id >= 1 and ws.id <= 999) end
+    if not numbered(first) or not numbered(second) then
+        return "refused Only numbered workspaces from 1 to 999 can be swapped."
+    end
+    if not first and not second then
+        return "refused Neither workspace is open, so there is nothing to swap."
+    end
+    for _, monitor in ipairs(hl.get_monitors()) do
+        local shown = monitor.active_workspace
+        if shown and shown.name:find("^mouse%-free%-") then
+            return "refused Leave Show Desktop before swapping workspaces."
+        end
+    end
+    local function describe(ws)
+        if not ws then return "not open" end
+        local count = ws.windows == 1 and "1 window" or ws.windows .. " windows"
+        return count .. " on " .. (ws.monitor and ws.monitor.name or "no screen")
+    end
+    if not req.apply then
+        return "dry workspace " .. a .. ": " .. describe(first) .. "; workspace " .. b .. ": " .. describe(second)
+    end
+    local both, from = first and second, first and a or b
+    local free = (not first and a) or (not second and b) or nil
+    local opened = first or second
+    if free and opened.monitor and hl.exec_scheduled_prop_refresh_immediately then
+        pcall(function()
+            hl.workspace_rule({ workspace = tostring(free), monitor = opened.monitor.name, persistent = true })
+            hl.exec_scheduled_prop_refresh_immediately()
+        end)
+        first, second = hl.get_workspace(a), hl.get_workspace(b)
+    end
+    local plan
+    if first and second then
+        local spare = 1000
+        while hl.get_workspace(spare) do spare = spare + 1 end
+        plan = { { a, spare }, { b, a }, { spare, b } }
+    else
+        plan = { first and { a, b } or { b, a } }
+    end
+    local function renumber(old, new)
+        local ok, result = pcall(function()
+            return hl.dispatch(hl.dsp.workspace.change_id({ workspace = old, id = new }))
+        end)
+        return ok and type(result) == "table" and result.ok == true
+    end
+    local done = {}
+    for _, step in ipairs(plan) do
+        if not renumber(step[1], step[2]) then
+            for i = #done, 1, -1 do renumber(done[i][2], done[i][1]) end
+            if free then pcall(hl.workspace_rule, { workspace = tostring(free), persistent = false }) end
+            return "refused Hyprland would not renumber workspace " .. step[1] .. "."
+        end
+        done[#done + 1] = step
+    end
+    local docking = rawget(_G, "desktop_docking")
+    if type(docking) == "table" and type(docking.affinities) == "table" then
+        docking.affinities[a], docking.affinities[b] = docking.affinities[b], docking.affinities[a]
+        if type(docking.save) == "function" then pcall(docking.save, docking) end
+    end
+    local minimize = rawget(_G, "desktop_minimize")
+    if type(minimize) == "table" and type(minimize.renumber) == "function" then pcall(minimize.renumber, a, b) end
+    local ok, problem = pcall(function()
+        for _, id in ipairs({ a, b }) do
+            if hl.get_workspace(id) then
+                hl.dispatch(hl.dsp.workspace.rename({ workspace = id, name = names[id] or tostring(id) }))
+            end
+        end
+        if req.config then
+            dofile(req.config)
+        elseif type(docking) == "table" and type(docking.refresh_rules) == "function" then
+            docking:refresh_rules()
+        end
+    end)
+    if free then pcall(hl.workspace_rule, { workspace = tostring(free), persistent = names[free] ~= nil }) end
+    if not ok then return "partial " .. tostring(problem) end
+    if both then return "ok swapped" end
+    return "ok moved " .. from .. " " .. free
+end)"""
+SWAP_LUA = " ".join(line.strip() for line in SWAP_LUA.splitlines())
+
+
+def swap_arguments(first, second, names, config, apply):
+    """The request table for SWAP_LUA; every string goes through lua_string, so no label or
+    path can end up as code, and the numbers are validated here, not trusted from the caller."""
+    first, second = workspace_id(first), workspace_id(second)
+    labels = ", ".join(f"[{workspace_id(number)}] = {lua_string(label)}" for number, label in names.items() if label is not None)
+    fields = [f"a = {first}", f"b = {second}", f"apply = {'true' if apply else 'false'}", f"names = {{ {labels} }}"]
+    if config is not None:
+        fields.append("config = " + lua_string(str(config)))
+    return "{ " + ", ".join(fields) + " }"
+
+
+class IPC:
+    def command(self, *args):
+        try:
+            result = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10, check=False)
+        except FileNotFoundError as exc:
+            raise WorkspaceError("hyprctl is not installed.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise WorkspaceError("Hyprland did not respond within 10 seconds.") from exc
+        if result.returncode:
+            raise WorkspaceError("Cannot contact Hyprland: " + (result.stderr or result.stdout).strip()[:240])
+        return result.stdout.strip()
+
+    def active_id(self):
+        return workspace_id(self.command("repl", ACTIVE_ID))
+
+    def live_ids(self):
+        text = self.command("repl", LIVE_IDS)
+        return {workspace_id(item) for item in text.splitlines()} if text else set()
+
+    def evaluate(self, code):
+        answer = self.command("-r", "eval", code)
+        if answer != "ok":
+            raise WorkspaceError("Hyprland rejected the workspace update: " + answer[:240])
+
+    def focus(self, number):
+        number = workspace_id(number)
+        self.evaluate(f"hl.dispatch(hl.dsp.focus({{ workspace = {number}, on_current_monitor = false }}))")
+
+    def sync(self, config_file):
+        self.evaluate("dofile(" + lua_string(str(config_file)) + ")")
+
+    def swap(self, first, second, names, config, apply=True):
+        """Renumber two workspaces in the compositor; names are the final labels of both numbers and
+        config the regenerated rules file to load. Returns ("swapped", None), ("moved", (from, to))
+        or ("dry", report). A refusal changed nothing; SwapPartial means the numbers did change."""
+        answer = self.command("repl", f"{SWAP_LUA}({swap_arguments(first, second, names, config, apply)})")
+        kind, _, rest = answer.partition(" ")
+        words = rest.split()
+        if kind == "dry":
+            return "dry", rest
+        if kind == "ok" and words == ["swapped"]:
+            return "swapped", None
+        if kind == "ok" and len(words) == 3 and words[0] == "moved" and all(w.isdecimal() for w in words[1:]):
+            return "moved", (int(words[1]), int(words[2]))
+        if kind == "refused":
+            raise WorkspaceError(rest[:240])
+        if kind == "partial":
+            raise SwapPartial(rest[:240])
+        raise WorkspaceError("Hyprland rejected the workspace swap: " + answer[:240])
+
+
+def notify_desktop(title, message):
+    try:
+        subprocess.run(["notify-send", "--app-name=Workspaces", title, message], timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def menu(prompt, entries="", current=None):
+    """Ask on the palette: the chosen row or the typed text, or None when cancelled. ENTRIES is the
+    rows, one per line (typed text is accepted too); CURRENT is the text a prompt without rows
+    starts with. The chooser's last row opens the swap menu, so Enter has one verb only where
+    every row swaps (the swap menu) or renames (the name prompt); those two lead with their action's
+    glyph, the chooser with the workspace's."""
+    rows = entries.splitlines()
+    swapping = bool(rows) and SWAP_ENTRY not in rows
+    glyph = RENAME_GLYPH if current is not None else SWAP_GLYPH if swapping else WORKSPACE_GLYPH
+    args = [GOOSE_PICK, "--dmenu", "--prompt", prompt, "--goose-icon=" + glyph]
+    if rows:
+        entries = "\n".join(label + "\0icon\x1f" + (SWAP_GLYPH if label == SWAP_ENTRY else WORKSPACE_GLYPH)
+                            for label in rows) + "\n"
+        args.append("--goose-meta=" + NAME_SEPARATOR)
+        if swapping:
+            args.append("--goose-verb=Swap")
+    if current is not None:
+        args += ["--search", current, "--placeholder=Workspace name…", "--goose-verb=Rename"]
+    try:
+        result = subprocess.run(args, input=entries, text=True, capture_output=True, check=False)
+    except FileNotFoundError as exc:
+        raise WorkspaceError("goose-pick is not installed; use the CLI with an explicit name or ID.") from exc
+    if result.returncode in {1, 2, -15}:
+        return None
+    if result.returncode:
+        raise WorkspaceError("Cannot open the workspace chooser: " + result.stderr.strip()[:240])
+    return result.stdout.removesuffix("\n")
+
+
+class WorkspaceManager:
+    def __init__(self, state_dir, config_file, ipc=None, notify=None):
+        self.state_dir = state_dir
+        self.state_file = state_dir / "workspaces.json"
+        self.config_file = config_file
+        self.ipc = IPC() if ipc is None else ipc
+        self.notify = (lambda message: notify_desktop("Workspaces", message)) if notify is None else notify
+
+    def load(self):
+        return read_state(self.state_file)
+
+    def save(self, values):
+        # JSON is canonical. Each file is atomic, but a crash between writes can
+        # leave the derived Lua stale. `sync` regenerates it from the JSON.
+        document = {"version": 1, "workspaces": {str(k): v for k, v in sorted(values.items())}}
+        validate_state(document)
+        atomic_write(self.state_file, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        try:
+            atomic_write(self.config_file, render_lua(values))
+        except (OSError, WorkspaceError) as exc:
+            raise WorkspaceError(f"Names were saved, but Lua generation failed: {exc}. Run desktop-workspaces sync to recover.") from exc
+
+    def apply(self, offline=False):
+        if offline:
+            return
+        try:
+            self.ipc.sync(self.config_file)
+        except WorkspaceError as exc:
+            raise WorkspaceError(f"Names were saved for the next session, but the live update failed: {exc} Run desktop-workspaces sync to retry.") from exc
+
+    def rename(self, number, name, offline=False):
+        number = workspace_id(number)
+        name = None if name is None else label(name)
+        with state_lock(self.state_dir / "workspaces.lock"):
+            values = self.load()
+            if name is not None and any(k != number and v is not None and v.casefold() == name.casefold() for k, v in values.items()):
+                raise WorkspaceError("That name already belongs to another workspace.")
+            # Retain a null entry after clear so a future reload also resets any
+            # old label and persistence without needing an in-memory history.
+            values[number] = name
+            self.save(values)
+            self.apply(offline)
+
+    def sync(self, offline=False):
+        with state_lock(self.state_dir / "workspaces.lock"):
+            atomic_write(self.config_file, render_lua(self.load()))
+            self.apply(offline)
+
+    def resolve(self, target):
+        if re.fullmatch(r"[0-9]+", target):
+            return workspace_id(target)
+        wanted = label(target).casefold()
+        for number, name in self.load().items():
+            if name is not None and name.casefold() == wanted:
+                return number
+        raise WorkspaceError("Unknown workspace name; choose an existing name or a number from 1 to 999.")
+
+    def entries(self, live=True):
+        values = self.load()
+        numbers = set(range(1, 11)) | {k for k, v in values.items() if v is not None}
+        if live:
+            numbers |= self.ipc.live_ids()
+        return {f"{number}{NAME_SEPARATOR}{values[number]}" if values.get(number) else str(number): number for number in sorted(numbers)}
+
+    def choose(self):
+        entries = self.entries()
+        chosen = menu("Workspace: ", "\n".join([*entries, SWAP_ENTRY]) + "\n")
+        if chosen is None:
+            return None
+        if chosen == SWAP_ENTRY:
+            return self.swap_with(None)
+        number = entries[chosen] if chosen in entries else self.resolve(chosen)
+        self.ipc.focus(number)
+        return None
+
+    def resolve_swappable(self, target):
+        bare = target.strip().casefold().removeprefix("name:")
+        if bare == "special" or bare.startswith("special:"):
+            raise WorkspaceError("Special workspaces can't be swapped.")
+        if bare.startswith("mouse-free-"):
+            raise WorkspaceError("Show Desktop workspaces are temporary and can't be swapped.")
+        return self.resolve(target)
+
+    def swap(self, first, second, dry_run=False):
+        """Exchange two workspace numbers with everything on them, and their saved names."""
+        first, second = workspace_id(first), workspace_id(second)
+        if first == second:
+            raise WorkspaceError(f"Choose two different workspaces; {first} was given twice.")
+        with state_lock(self.state_dir / "workspaces.lock"):
+            before = self.load()
+            after = swap_state(before, first, second)
+            names = {first: after.get(first), second: after.get(second)}
+            config = None if after == before else self.config_file
+            # Ask first, without changing anything: a refusal, or no compositor, must leave the saved names alone.
+            _, report = self.ipc.swap(first, second, names, None, apply=False)
+            if dry_run:
+                return f"Dry run, nothing changed: {report}."
+            if config is not None:
+                try:
+                    self.save(after)
+                except (WorkspaceError, OSError):
+                    self.save(before)
+                    raise
+            try:
+                kind, detail = self.ipc.swap(first, second, names, config)
+            except SwapPartial as exc:
+                raise WorkspaceError(f"Workspaces {first} and {second} were renumbered, but finishing the update failed: {exc} Run desktop-workspaces sync to retry.") from exc
+            except WorkspaceError:
+                if config is not None:
+                    self.save(before)
+                raise
+        if kind == "moved":
+            return f"Workspace {detail[0]} is now workspace {detail[1]}."
+        return f"Swapped workspaces {first} and {second}."
+
+    def swap_with(self, target, dry_run=False):
+        """Swap the current workspace with TARGET, or with one picked from a menu when it is None."""
+        try:
+            current = self.ipc.active_id()
+        except WorkspaceError as exc:
+            if str(exc) != ID_ERROR:
+                raise
+            raise WorkspaceError("Switch to a numbered workspace first; special and Show Desktop workspaces can't be swapped.") from exc
+        picked = target is None
+        if picked:
+            entries = {text: number for text, number in self.entries().items() if number != current}
+            chosen = menu(f"Swap workspace {current} with… ", "\n".join(entries) + "\n")
+            if chosen is None:
+                return None
+            target = entries[chosen] if chosen in entries else self.resolve_swappable(chosen)
+        message = self.swap(current, target, dry_run)
+        # A menu choice has no other feedback (the windows look the same), so say that it happened.
+        if picked and not dry_run:
+            self.notify(message)
+        return message
+
+    def swap_targets(self, targets, dry_run=False):
+        if len(targets) > 2:
+            raise WorkspaceError("swap takes two workspaces at most.")
+        numbers = [self.resolve_swappable(target) for target in targets]
+        if len(numbers) == 2:
+            return self.swap(*numbers, dry_run=dry_run)
+        return self.swap_with(numbers[0] if numbers else None, dry_run)
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__, epilog="Names preserve numeric IDs and existing Super+digits. Escape cancels menus. With desktop-docking enabled, workspace monitor affinities persist across login and hotplug; naming preserves the current workspace grouping.")
+    state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    config_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    result.add_argument("--state-dir", type=Path, default=state_root / "desktop-controls", help="state directory (default: $XDG_STATE_HOME/desktop-controls)")
+    result.add_argument("--config-file", type=Path, default=config_root / "hypr/desktop-workspaces.generated.lua", help="generated Lua file (default: $XDG_CONFIG_HOME/hypr/desktop-workspaces.generated.lua)")
+    result.add_argument("--notify-errors", action="store_true", help="also show errors in a desktop notification")
+    sub = result.add_subparsers(dest="action", required=True)
+    rename = sub.add_parser("rename", help="name the current workspace; opens an editable prompt when LABEL is omitted")
+    rename.add_argument("label", nargs="?", metavar="LABEL")
+    clear = sub.add_parser("clear", help="remove the current workspace name and persistence")
+    for command in (rename, clear):
+        command.add_argument("--id", type=int, help="use this workspace ID instead of the active workspace")
+        command.add_argument("--offline", action="store_true", help="save only; requires --id and, for rename, LABEL")
+    sub.add_parser("choose", help="choose an existing workspace, or type a numeric ID or saved name; \"Swap numbers…\" swaps the current one")
+    focus = sub.add_parser("focus", help="focus an ID or saved name on its current monitor")
+    focus.add_argument("target", metavar="ID_OR_NAME")
+    swap = sub.add_parser("swap", help="swap the numbers of two workspaces; windows, names and screens stay together (a free number just renumbers)")
+    swap.add_argument("targets", nargs="*", metavar="ID_OR_NAME", help="two workspaces; one is swapped with the current workspace; none opens a menu for it")
+    swap.add_argument("--dry-run", action="store_true", help="say what would happen without changing anything")
+    listing = sub.add_parser("list", help="list saved, default and live numeric workspaces")
+    listing.add_argument("--offline", action="store_true", help="omit live workspace IDs; do not contact Hyprland")
+    sync = sub.add_parser("sync", help="regenerate Lua from saved state and apply workspace-only updates")
+    sync.add_argument("--offline", action="store_true", help="regenerate Lua without contacting Hyprland")
+    return result
+
+
+def main(argv=None):
+    arguments = parser().parse_args(argv)
+    try:
+        manager = WorkspaceManager(arguments.state_dir.expanduser().absolute(), arguments.config_file.expanduser().absolute())
+        if arguments.action in ("rename", "clear"):
+            if arguments.offline and (arguments.id is None or (arguments.action == "rename" and arguments.label is None)):
+                raise WorkspaceError("Offline edits require --id and an explicit LABEL when renaming.")
+            number = workspace_id(arguments.id) if arguments.id is not None else manager.ipc.active_id()
+            name = None
+            if arguments.action == "rename":
+                name = arguments.label
+                if name is None:
+                    name = menu(f"Name workspace {number}: ", current=manager.load().get(number) or "")
+                    if name is None:
+                        return 0
+            manager.rename(number, name, arguments.offline)
+        elif arguments.action == "choose":
+            message = manager.choose()
+            if message:
+                print(message)
+        elif arguments.action == "swap":
+            message = manager.swap_targets(arguments.targets, arguments.dry_run)
+            if message:
+                print(message)
+        elif arguments.action == "focus":
+            manager.ipc.focus(manager.resolve(arguments.target))
+        elif arguments.action == "list":
+            print("\n".join(manager.entries(not arguments.offline)))
+        elif arguments.action == "sync":
+            manager.sync(arguments.offline)
+        return 0
+    except (WorkspaceError, OSError) as exc:
+        message = str(exc)
+        print("desktop-workspaces: " + message, file=sys.stderr)
+        if arguments.notify_errors:
+            notify_desktop("Workspace action failed", message)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

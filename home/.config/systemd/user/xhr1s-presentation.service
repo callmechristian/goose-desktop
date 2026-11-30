@@ -1,0 +1,16 @@
+[Unit]
+Description=Presentation mode and screen-sharing metadata watcher
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/xhr1s/.local/bin/desktop-presentation watch
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=graphical-session.target

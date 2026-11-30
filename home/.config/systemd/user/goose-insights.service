@@ -1,0 +1,16 @@
+[Unit]
+Description=Collect GoOSe, Codex and Claude Code run metrics into the insights store
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/goose-agent
+ExecStart=%h/goose-agent/.venv/bin/python -m insights collect --budget 120
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=1G
+TimeoutStartSec=300
+KillMode=control-group
+StandardInput=null
+Environment=PYTHONDONTWRITEBYTECODE=1

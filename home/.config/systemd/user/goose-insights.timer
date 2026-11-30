@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the GoOSe insights store every ten minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+AccuracySec=30s
+Unit=goose-insights.service
+
+[Install]
+WantedBy=timers.target

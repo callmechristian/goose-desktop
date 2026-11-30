@@ -1,0 +1,3 @@
+#!/usr/bin/bash
+set -euo pipefail
+exec /home/xhr1s/.local/share/xhr1s-backgrounds/runtime-venv/bin/python /home/xhr1s/.local/share/xhr1s-backgrounds/backgroundctl.py "$@"

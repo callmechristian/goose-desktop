@@ -1,0 +1,47 @@
+#!/usr/bin/python3 -I
+"""Open images in Swayimg; a native picker when launched without files."""
+import os
+from pathlib import Path
+import sys
+
+
+def choose_images():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import GLib, Gtk
+    Gtk.init(None)
+    dialog = Gtk.FileChooserNative.new('GoOSe · Open images', None,
+                                     Gtk.FileChooserAction.OPEN, 'Open', 'Cancel')
+    dialog.set_select_multiple(True)
+    pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+    if pictures and Path(pictures).is_dir():
+        dialog.set_current_folder(pictures)
+    supported = Gtk.FileFilter()
+    supported.set_name('Images')
+    supported.add_mime_type('image/*')
+    dialog.add_filter(supported)
+    everything = Gtk.FileFilter()
+    everything.set_name('All files')
+    everything.add_pattern('*')
+    dialog.add_filter(everything)
+    response = dialog.run()
+    paths = dialog.get_filenames() if response == Gtk.ResponseType.ACCEPT else []
+    dialog.destroy()
+    return paths
+
+
+def main():
+    paths = sys.argv[1:]
+    if paths and paths[0] == '--':
+        paths = paths[1:]
+    if not paths:
+        paths = choose_images()
+    if not paths:
+        return 0
+    # Each path remains a literal argument, including spaces or shell punctuation.
+    paths = [os.path.abspath(path) for path in paths]
+    os.execv('/usr/bin/swayimg', ['swayimg', '--', *paths])
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

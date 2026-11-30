@@ -1,0 +1,10 @@
+# Retires mako: this file shadows /usr/share/dbus-1/services/fr.emersion.mako.service (the same file name in the
+# user's directory wins, as org.freedesktop.secrets does here), so a notification sent while nothing owns
+# org.freedesktop.Notifications starts goose-notify, never mako. dbus-broker activates only through systemd:
+# SystemdService names the user unit that runs goose-notify (~/.config/systemd/user/goose-notify.service).
+# Exec is never run once SystemdService is found; it only keeps the file valid (an Exec-only file would run
+# in a transient dbus-:1.N unit of the broker's, outside a unit of ours).
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=/bin/false
+SystemdService=goose-notify.service

@@ -1,0 +1,1149 @@
+#!/usr/bin/python3 -I
+"""Local app, file and desktop-action launcher; no shell or query history."""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import warnings
+
+HOME = Path('/home/xhr1s')
+CATALOGUE = HOME / '.local/share/xhr1s-desktop/commands.json'
+# GoOSe's own generic words per desktop id ("whiteboard" finds Rnote); see docs/launcher-keywords.md.
+APP_KEYWORDS = HOME / '.local/share/xhr1s-desktop/app-keywords.json'
+MAX_CATALOGUE_BYTES = 256 * 1024
+MAX_KEYWORDS = 40
+FILE_SEARCH = HOME / '.local/bin/desktop-file-search'
+GOOSE_PICK = HOME / '.local/bin/goose-pick'
+LUCIDE_FILE = HOME / '.local/lib/goose-style/lucide.py'
+_lucide = None
+# How long the resident launcher may take to acknowledge an open before the one-shot runs. A
+# request it reads later than RESIDENT_LATE after sending is refused (`until`), so the palette
+# never opens over the one-shot launcher that took its place.
+RESIDENT_SECONDS = 1.5
+RESIDENT_LATE = 1.0
+PLACEHOLDERS = {'menu': 'Find an app, file or action…', 'apps': 'Find an app…',
+                'actions': 'Find an action…', 'keys': 'Find a shortcut…'}
+MAX_APPS = 512
+FILE_SCAN_SECONDS = 0.12
+FILE_SCAN_RESULTS = 6000
+ALLOWED_EXECUTABLES = frozenset({
+    '/usr/bin/foot', '/usr/bin/thunar', '/usr/bin/chromium', '/usr/bin/fuzzel',
+    '/usr/bin/pavucontrol', '/usr/bin/quickshell',
+    '/usr/bin/wpctl', '/usr/bin/brightnessctl', '/usr/bin/rog-control-center', '/usr/bin/zeditor',
+    '/home/xhr1s/.config/hypr/desktop-menu',
+    *('/home/xhr1s/.local/bin/' + name for name in (
+        'desktop-agent', 'desktop-commands', 'desktop-workspaces', 'desktop-layouts', 'desktop-notes',
+        'desktop-file-search', 'desktop-file-search-window', 'desktop-background', 'desktop-power',
+        'desktop-webcam',
+        'desktop-capture', 'desktop-lock', 'desktop-clipboard', 'desktop-presentation', 'desktop-dictation', 'desktop-speech', 'zen', 'desktop-bitwarden',
+        'desktop-taskmanager', 'goose-view', 'desktop-present-overlay', 'thunar')),
+})
+ZONES = {'left', 'right', 'top', 'bottom', 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'}
+DIRECTIONS = {'left', 'right', 'up', 'down'}
+WINDOW_ACTIONS = {'window.close', 'window.float', 'window.fullscreen', 'window.maximize', 'window.minimize'}
+WINDOW_ACTIONS |= {'window.zone.' + value for value in ZONES}
+WINDOW_ACTIONS |= {'window.move.' + value for value in DIRECTIONS}
+WINDOW_ACTIONS |= {'window.resize.' + value for value in DIRECTIONS}
+WINDOW_ACTIONS |= {'window.nudge.' + value for value in DIRECTIONS}
+WINDOW_ACTIONS |= {'window.workspace.' + str(number) for number in range(1, 11)}
+WINDOW_ACTIONS |= {'window.workspace.previous', 'window.workspace.next'}
+# window.restore-last targets no window, so focus moving while the menu is open does not matter.
+ACTIONS = WINDOW_ACTIONS | {'logout', 'reload', 'keys', 'mouse.release', 'mouse.desktop', 'window.restore-last', 'notes.peek'}
+ACTIONS |= {'workspace.' + str(number) for number in range(1, 11)}
+ACTIONS |= {'focus.' + value for value in DIRECTIONS}
+
+
+class CommandError(Exception):
+    pass
+
+
+class LauncherUnavailable(CommandError):
+    """The QML launcher could not start (as opposed to the user dismissing it)."""
+
+
+def clean_text(value, limit=180):
+    if (not isinstance(value, str) or not 1 <= len(value) <= limit
+            or any(unicodedata.category(c).startswith('C') or c in '\u2028\u2029' for c in value)):
+        raise CommandError('Command descriptions must be bounded plain text.')
+    return value
+
+
+def validate_catalogue(value):
+    if not isinstance(value, dict) or set(value) != {'version', 'commands'} or value['version'] != 1:
+        raise CommandError('Unsupported command catalogue.')
+    commands = value['commands']
+    if not isinstance(commands, list) or not 1 <= len(commands) <= 256:
+        raise CommandError('Invalid command catalogue size.')
+    seen = set()
+    for item in commands:
+        if not isinstance(item, dict) or not {'id', 'category', 'title', 'keys'} <= set(item):
+            raise CommandError('Incomplete command entry.')
+        if set(item) - {'id', 'category', 'title', 'keys', 'keywords', 'argv', 'action'}:
+            raise CommandError('Unknown command field.')
+        ident = item['id']
+        if not isinstance(ident, str) or not re.fullmatch(r'[a-z][a-z0-9_.-]{0,79}', ident) or ident in seen:
+            raise CommandError('Command identifiers must be unique.')
+        seen.add(ident)
+        clean_text(item['category'], 32)
+        clean_text(item['title'], 100)
+        if not isinstance(item['keys'], list) or len(item['keys']) > 8:
+            raise CommandError('Invalid shortcut list.')
+        for key in item['keys']:
+            clean_text(key, 60)
+        if not isinstance(item.get('keywords', []), list) or len(item.get('keywords', [])) > MAX_KEYWORDS:
+            raise CommandError('Invalid keyword list.')
+        for word in item.get('keywords', []):
+            clean_text(word, 40)
+        if 'action' in item and 'argv' in item:
+            raise CommandError('A command must have only one action.')
+        if 'action' in item and (not isinstance(item['action'], str) or item['action'] not in ACTIONS):
+            raise CommandError('Unknown desktop action.')
+        if 'argv' in item:
+            argv = item['argv']
+            if not isinstance(argv, list) or not 1 <= len(argv) <= 20:
+                raise CommandError('Invalid command arguments.')
+            for arg in argv:
+                clean_text(arg, 1024)
+            if argv[0] not in ALLOWED_EXECUTABLES:
+                raise CommandError('Unsupported command executable.')
+        if not item['keys'] and 'argv' not in item and 'action' not in item:
+            raise CommandError('An entry needs either a shortcut or an action.')
+    return commands
+
+
+def load_catalogue(path=None):
+    """Read a fixed local trusted catalogue, not a query-supplied command file."""
+    try:
+        fd = os.open(CATALOGUE if path is None else path,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or info.st_size > MAX_CATALOGUE_BYTES):
+                raise CommandError('The command catalogue must be user-owned and not writable by others.')
+            raw = handle.read(MAX_CATALOGUE_BYTES + 1)
+        if len(raw) > MAX_CATALOGUE_BYTES:
+            raise CommandError('The command catalogue is too large.')
+        return validate_catalogue(json.loads(raw))
+    except (OSError, ValueError, RecursionError) as error:
+        raise CommandError('The desktop command catalogue could not be read.') from error
+
+
+def pick(labels, prompt, guide=False, *, message='', placeholder=None, icons=None, glyph=None, verb=None):
+    """A short menu on the resident palette (goose-pick; fuzzel when the palette is not running):
+    the chosen index, or None. glyph: the menu's header glyph; verb: what Enter does on every row
+    (the palette's own "Choose" otherwise)."""
+    if not labels:
+        return None
+    argv = [str(GOOSE_PICK), '--dmenu', '--index', '--only-match', '--no-icons',
+            '--log-level=none', '--log-no-syslog', '--lines=12', '--width=72', '--layer=overlay',
+            '--prompt=' + prompt]
+    # A confirmation is no search: it keeps the palette's (and fuzzel's) own "Type to filter…".
+    if placeholder or guide:
+        argv.append('--placeholder=' + (placeholder or PLACEHOLDERS['keys']))
+    if guide:
+        argv.append('--goose-meta=  ·  ')     # "Title  ·  Section  [Keys]": the section is the note
+    if glyph:
+        argv.append('--goose-icon=' + glyph)
+    if verb:
+        argv.append('--goose-verb=' + verb)
+    if icons:
+        if len(icons) != len(labels):
+            raise CommandError('Menu icons must match their entries.')
+        argv.remove('--no-icons')
+        labels = [text + '\0icon\x1f' + clean_text(icon, 1024) for text, icon in zip(labels, icons)]
+    if message:
+        argv.append('--mesg=' + message)
+    try:
+        result = subprocess.run(argv, input='\n'.join(labels) + '\n', text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    except OSError as error:
+        raise CommandError('The command picker could not open.') from error
+    if result.returncode != 0:
+        return None
+    answer = result.stdout.strip()
+    if not re.fullmatch(r'[0-9]{1,4}', answer):
+        return None
+    index = int(answer)
+    return index if 0 <= index < len(labels) else None
+
+
+# Key names as GooseKbd spells them (goose-style DESIGN, Key legends), so a shortcut reads the
+# same in the launcher, the keyboard shortcuts guide and Settings, and searching "enter" finds
+# Super+Return. Arrows stay words here (searchable); GooseKbd draws them as arrows.
+KEY_NAMES = {
+    'return': 'Enter', 'enter': 'Enter', 'kp_enter': 'Enter', 'escape': 'Esc', 'esc': 'Esc',
+    'ctrl': 'Ctrl', 'control': 'Ctrl', 'shift': 'Shift', 'alt': 'Alt', 'mod1': 'Alt',
+    'super': 'Super', 'meta': 'Super', 'mod4': 'Super', 'win': 'Super', 'logo': 'Super',
+    'space': 'Space', 'tab': 'Tab', 'up': 'Up', 'down': 'Down', 'left': 'Left', 'right': 'Right',
+    'left drag': 'Left drag', 'right drag': 'Right drag', 'mouse:272': 'Left drag', 'mouse:273': 'Right drag',
+    'mouse wheel': 'Wheel', 'wheel': 'Wheel', 'wheel up': 'Wheel up', 'wheel down': 'Wheel down',
+    'mouse_up': 'Wheel up', 'mouse_down': 'Wheel down',
+}
+# "In Swayimg: g / Enter": keys that work only inside one app.
+CONTEXT_KEYS = re.compile(r'In ([^:]{1,40}):[ \t]*(.+)')
+# Action categories shown under another name. "Applications" actions open an app; shown as
+# is, they would read like rows of the launcher's Apps section.
+CATEGORY_NAMES = {'Applications': 'Launch'}
+
+
+def key_name(name):
+    key = ' '.join(name.split())
+    lower = key.casefold()
+    if lower in KEY_NAMES:
+        return KEY_NAMES[lower]
+    if re.fullmatch(r'f(?:[1-9]|1[0-9]|2[0-4])', lower):
+        return lower.upper()
+    return key.upper() if len(key) == 1 else key[:1].upper() + key[1:]
+
+
+def key_combo(text):
+    """'super+return' -> 'Super+Enter'. A '+' right after a separator is the plus key ('Ctrl++')."""
+    keys, current = [], ''
+    for char in text:
+        if char == '+' and current.strip():
+            keys.append(key_name(current))
+            current = ''
+        else:
+            current += char
+    if current.strip():
+        keys.append(key_name(current))
+    return '+'.join(keys)
+
+
+def shortcut_groups(specs):
+    """A catalogue entry's shortcuts by where they work, as (context, combos), each combo
+    normalised; keys that work everywhere come first:
+    ['Super+D', 'Super+R'] -> [('', ['Super+D', 'Super+R'])];
+    ['In Swayimg: g / Enter'] -> [('In Swayimg', ['G', 'Enter'])];
+    ['Super+D', 'In Swayimg: g'] -> [('', ['Super+D']), ('In Swayimg', ['G'])]."""
+    groups = {}
+    for spec in specs:
+        text = ' '.join(spec.split())
+        match = CONTEXT_KEYS.fullmatch(text)
+        combos = groups.setdefault('In ' + match[1].strip() if match else '', [])
+        for part in (match[2] if match else text).split(' / '):
+            combo = key_combo(part.strip())
+            if combo and combo not in combos:
+                combos.append(combo)
+    return sorted(((context, combos) for context, combos in groups.items() if combos),
+                  key=lambda group: group[0] != '')
+
+
+def shortcut_keys(specs):
+    """The keys one row shows, as (context, combos): the ones that work everywhere, else the
+    first app's: ['In Swayimg: g / Enter'] -> ('In Swayimg', ['G', 'Enter'])."""
+    groups = shortcut_groups(specs)
+    return groups[0] if groups else ('', [])
+
+
+def keys_text(item):
+    return '; '.join((context + ': ' if context else '') + ' / '.join(combos)
+                     for context, combos in shortcut_groups(item['keys']))
+
+
+def display_category(category):
+    return CATEGORY_NAMES.get(category, category)
+
+
+def label(item, guide=False):
+    keys = keys_text(item)
+    description = item['category'] + ' · ' + item['title']
+    return (description + '  [' + keys + ']') if guide else (item['title'] + '  ·  ' + item['category'] + ('  [' + keys + ']' if keys else ''))
+
+
+def natural(text):
+    """A sort key that orders numbers by value: "workspace 2" before "workspace 10"."""
+    # isdecimal, not isdigit: "²" is a digit that int() refuses (and that \d never splits off).
+    return [(0, int(part), '') if part.isdecimal() else (1, 0, part) for part in re.split(r'(\d+)', text.casefold()) if part]
+
+
+# The keyboard shortcuts guide's sections, in the order someone new to the desktop needs
+# them: help and GoOSe's own keys, launching, windows and workspaces, then the tools and
+# the hardware keys. Other categories follow by name, and keys that work only inside one
+# app ("In Swayimg") come last. Within a section the catalogue's own order stands.
+GUIDE_SECTIONS = ('Help', 'System', 'Launch', 'Files', 'Notes', 'Projects', 'Settings', 'Windows',
+                  'Workspaces', 'Desktop', 'Capture', 'Clipboard', 'Voice', 'Speech', 'Audio', 'Display',
+                  'Presentation', 'Session', 'Power', 'Mouse')
+# "Switch to workspace 3" on Super+3: a numbered title whose key is the number's own key.
+NUMBERED = re.compile(r'(.*\S)[ \t]+([1-9][0-9]?)')
+
+
+def guide_rank(row):
+    if row['context']:
+        return (2, natural(row['context']))
+    section = row['section']
+    return (0, GUIDE_SECTIONS.index(section)) if section in GUIDE_SECTIONS else (1, natural(section))
+
+
+def number_family(row):
+    """(section, title prefix, key prefix) and the number, for a row like "Switch to workspace 3"
+    on Super+3 (10 is on 0, as on the number row); None otherwise."""
+    match = NUMBERED.fullmatch(row['title'])
+    if not match or len(row['combos']) != 1:
+        return None
+    number = int(match[2])
+    head, _, key = row['combos'][0].rpartition('+')
+    return ((row['section'], match[1], head), number) if head and key == str(number % 10) else None
+
+
+def collapse_families(rows):
+    """Numbered rows of one section that count up from 1 on their number keys share one row:
+    "Switch to workspace 1" ... "Switch to workspace 10" become "Switch to workspace 1–10" on
+    Super+1…0, in the first one's place. Every combination stays searchable."""
+    families = {}
+    for row in rows:
+        family = number_family(row)
+        if family:
+            families.setdefault(family[0], []).append((family[1], row))
+    shared = {}
+    for key, members in families.items():
+        numbers = [number for number, _ in members]
+        if 3 <= len(members) <= 10 and numbers == list(range(1, len(members) + 1)):
+            first = members[0][1]
+            last = len(members)
+            shared[id(first)] = dict(first, title=f'{key[1]} 1–{last}', combos=[f'{key[2]}+1…{last % 10}'],
+                                     search=[combo for _, row in members for combo in row['combos']])
+            shared.update((id(row), None) for _, row in members[1:])
+    out = []
+    for row in rows:
+        row = shared.get(id(row), row)
+        if row is not None:
+            out.append(row)
+    return out
+
+
+def shortcut_entries(commands):
+    """The keyboard shortcuts guide's rows: one per catalogue entry and place its keys work
+    (everywhere, or "In Swayimg"), by section (GUIDE_SECTIONS), with numbered families on
+    one row. The launcher lists them in keys mode, where nothing runs."""
+    rows = []
+    for item in commands:
+        for context, combos in shortcut_groups(item['keys']):
+            rows.append({'item': item, 'context': context, 'title': item['title'], 'combos': combos,
+                         'search': combos, 'section': context or display_category(item['category'])})
+    rows.sort(key=guide_rank)
+    entries = []
+    for row in collapse_families(rows):
+        item, head = row['item'], row['title'] + '  ·  ' + row['section'] + '  ['
+        entries.append({'kind': 'shortcut', 'value': item, 'icon': action_icon(item),
+                        # The launcher's search text (every combination) and the plain list's line.
+                        'label': head + ' / '.join(row['search']) + ']',
+                        'guide_label': head + ' / '.join(row['combos']) + ']',
+                        'fields': {'kind': 'shortcut', 'title': row['title'], 'subtitle': row['section'],
+                                   'context': row['context'], 'category': item['category'],
+                                   'keys': row['combos']}})
+    return entries
+
+
+def show_keys(commands):
+    entries = shortcut_entries(commands)
+    try:
+        # The guide only lists shortcuts: whatever it answers, nothing runs.
+        unfolding_pick(entries, '', placeholder=PLACEHOLDERS['keys'], mode='keys')
+    except LauncherUnavailable:
+        # A plain list is kept only for when the QML launcher cannot start. Its rows only list,
+        # so Enter only closes it.
+        pick([entry['guide_label'] for entry in entries], 'Shortcuts  /  ', guide=True,
+             icons=[entry['icon'] for entry in entries], glyph='keyboard', verb='Close')
+
+
+def ipc(expression):
+    try:
+        result = subprocess.run(['/usr/bin/hyprctl', 'repl', expression], capture_output=True,
+                                text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CommandError('The desktop did not respond.') from error
+    if result.returncode or len(result.stdout) > 4096:
+        raise CommandError('The desktop rejected that command.')
+    return result.stdout.strip()
+
+
+SNAPSHOT = '''(function()
+    local w=hl.get_active_window()
+    if not w or not w.mapped or w.hidden or not w.workspace then return "NONE" end
+    return table.concat({w.stable_id,w.pid,w.workspace.id},"|")
+end)()'''
+
+
+def capture_window():
+    signature = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', '')
+    if not signature or len(signature) > 256:
+        return None
+    reply = ipc(SNAPSHOT)
+    if reply == 'NONE':
+        return None
+    try:
+        fields = reply.split('|')
+        if len(fields) != 3:
+            raise ValueError()
+        ident, pid, workspace = [int(value) for value in fields]
+        if not (1 <= ident <= 2**53 - 1 and 1 <= pid <= 2**31 - 1 and 1 <= workspace <= 2**31 - 1):
+            raise ValueError()
+    except ValueError as error:
+        raise CommandError('The focused window could not be identified.') from error
+    return {'session': signature, 'id': ident, 'pid': pid, 'workspace': workspace}
+
+
+# SNAPSHOT's window, kept in the compositor for the resident palette (C2), in one call: what its
+# window actions must still find focused, as Super+Space's key press leaves it. nil without one.
+PALETTE_TARGET = '''(function()
+    local w=hl.get_active_window()
+    if not w or not w.mapped or w.hidden or not w.workspace then _G.desktop_palette_target=nil return "NONE" end
+    _G.desktop_palette_target={id=w.stable_id,pid=w.pid,workspace=w.workspace.id}
+    return "SET"
+end)()'''
+
+
+def target_palette():
+    """Before the resident palette opens from here (not from its key): the focused window. Without
+    the compositor an older capture would stay, so this fails then."""
+    if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') or ipc(PALETTE_TARGET) not in ('SET', 'NONE'):
+        raise CommandError('The focused window could not be identified.')
+
+
+# Super+Ctrl+arrows resized and Super+Shift+arrows moved a floating window by this much before the
+# grid, and still do until Hyprland reloads a config that has the grid (desktop_grid).
+STEPS = {'left': (-40, 0), 'right': (40, 0), 'up': (0, -40), 'down': (0, 40)}
+
+
+def dispatched(operation):
+    return f'local result=hl.dispatch({operation}); return result and result.ok==true and "APPLIED" or "REJECTED"'
+
+
+def window_expression(action, captured, *, palette=False):
+    """Lua for `hyprctl repl` that applies a window action to the window the menu opened over.
+    The one-shot menu captured that window itself (captured); the resident palette's capture is
+    the compositor's desktop_palette_target, which the key press or `desktop-commands
+    menu|actions` left there (palette: NONE without one)."""
+    if action not in WINDOW_ACTIONS:
+        raise CommandError('Unknown window command.')
+    if palette:
+        target = 'local t=rawget(_G,"desktop_palette_target")\n    if type(t)~="table" then return "NONE" end\n    '
+        ident, pid, workspace = 't.id', 't.pid', 't.workspace'
+    else:
+        if not captured or captured['session'] != os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+            raise CommandError('Focus a window and open the command menu again.')
+        for key in ('id', 'pid', 'workspace'):
+            if type(captured[key]) is not int or not 1 <= captured[key] <= 2**53 - 1:
+                raise CommandError('The original window is no longer available.')
+        target = ''
+        ident, pid, workspace = captured['id'], captured['pid'], captured['workspace']
+    if action.startswith('window.zone.'):
+        zone = action.rsplit('.', 1)[1]
+        dispatch = 'return desktop_zones.snap("' + zone + '",w) and "APPLIED" or "REJECTED"'
+    elif action.startswith(('window.nudge.', 'window.move.', 'window.resize.')):
+        # As Super+Shift+arrows (nudge), Super+Shift+Space+arrows (move) and Super+Ctrl+arrows (resize):
+        # a step on the grid and the screen edge (window-grid.lua). Without the grid (Hyprland not
+        # reloaded yet), what the keys did before: 40 px for a floating window (and for a resize), the
+        # layout's own move for a tiled one.
+        direction = action.rsplit('.', 1)[1]
+        grid = {'nudge': 'move', 'move': 'edge', 'resize': 'resize'}[action.split('.')[1]]
+        native = f'hl.dsp.window.move({{direction="{direction}",window=w}})'
+        if grid == 'resize':
+            x, y = STEPS[direction]
+            native = f'hl.dsp.window.resize({{x={x},y={y},relative=true,window=w}})'
+        elif grid == 'move':
+            x, y = STEPS[direction]
+            native = f'(w.floating and hl.dsp.window.move({{x={x},y={y},relative=true,window=w}}) or {native})'
+        dispatch = (f'local grid=rawget(_G,"desktop_grid")\n'
+                    f'    if type(grid)=="table" and type(grid.{grid})=="function" then\n'
+                    f'        return grid.{grid}("{direction}",w) and "APPLIED" or "REJECTED"\n'
+                    f'    end\n'
+                    f'    {dispatched(native)}')
+    elif action == 'window.minimize':
+        # As Super+H (window-minimize.lua). desktop-commands is live once deployed, the module only
+        # once Hyprland reloads its config: MISSING until then.
+        dispatch = ('local m=rawget(_G,"desktop_minimize")\n'
+                    '    if type(m)~="table" or type(m.minimize)~="function" then return "MISSING" end\n'
+                    '    return m.minimize(w) and "APPLIED" or "REJECTED"')
+    else:
+        if action == 'window.close':
+            operation = 'hl.dsp.window.close({window=w})'
+        elif action == 'window.float':
+            operation = 'hl.dsp.window.float({action="toggle",window=w})'
+        elif action in {'window.fullscreen', 'window.maximize'}:
+            mode = 'fullscreen' if action == 'window.fullscreen' else 'maximized'
+            operation = 'hl.dsp.window.fullscreen({mode="' + mode + '",action="toggle",window=w})'
+        elif action in {'window.workspace.previous', 'window.workspace.next'}:
+            selector = 'e-1' if action.endswith('.previous') else 'e+1'
+            operation = f'hl.dsp.window.move({{workspace="{selector}",window=w}})'
+        else:
+            number = int(action.rsplit('.', 1)[1])
+            operation = f'hl.dsp.window.move({{workspace={number},window=w}})'
+        dispatch = dispatched(operation)
+    # Native stable_id is session-scoped; the single compositor callback both checks
+    # the original focus and dispatches to its explicit userdata. No refocus/fallback.
+    return f'''(function()
+    {target}local w=hl.get_active_window()
+    if not w or not w.mapped or w.hidden or not w.workspace
+        or w.stable_id~={ident} or w.pid~={pid}
+        or w.workspace.id~={workspace} then return "STALE" end
+    {dispatch}
+end)()'''
+
+
+# As Super+Shift+H: the window minimized last, preferring one minimized from the workspace on the
+# focused screen. It acts on no window the menu opened over, so there is no focus to check first.
+RESTORE_LAST = '''(function()
+    local m=rawget(_G,"desktop_minimize")
+    if type(m)~="table" or type(m.restore_last)~="function" then return "MISSING" end
+    return m.restore_last() and "APPLIED" or "REJECTED"
+end)()'''
+MINIMIZE_MISSING = "Minimize isn't loaded yet. Reload the desktop configuration with Super+Shift+R."
+
+# As Super+Ctrl+N: every open note onto the focused screen, or, with a peek on, back where it was (notes-peek.lua).
+# With no note open it opens the dock's Notes menu, as Super+N does. It acts on no window the menu opened over.
+NOTES_PEEK = '''(function()
+    local m=rawget(_G,"desktop_notes_peek")
+    if type(m)~="table" or type(m.toggle)~="function" then return "MISSING" end
+    return m.toggle() and "APPLIED" or "REJECTED"
+end)()'''
+NOTES_PEEK_MISSING = "Notes peek isn't loaded yet. Reload the desktop configuration with Super+Shift+R."
+
+
+def launch(argv, managed=True):
+    command = (['/usr/bin/uwsm', 'app', '--'] if managed else []) + argv
+    try:
+        # Never wait with a timeout on a GUI's lifetime, and never inherit query data.
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    except OSError as error:
+        raise CommandError('The selected command could not start.') from error
+
+
+def execute(item, commands, captured, *, palette=False):
+    """Run a catalogue entry. A window action applies only to the window the menu opened over:
+    captured (the one-shot menu's), or the compositor's desktop_palette_target with palette."""
+    if 'argv' in item:
+        launch(item['argv'])
+        return
+    action = item.get('action')
+    if action == 'keys':
+        if not open_resident('keys'):
+            show_keys(commands)
+    elif action == 'mouse.release':
+        result = ipc('(function() return desktop_mouse_escape.release() and \"APPLIED\" or \"REJECTED\" end)()')
+        if result != 'APPLIED':
+            raise CommandError('Mouse release could not find an active screen.')
+    elif action == 'mouse.desktop':
+        result = ipc('(function() return desktop_mouse_escape.show_desktop() and "APPLIED" or "REJECTED" end)()')
+        if result != 'APPLIED':
+            raise CommandError('A free desktop is unavailable on this screen.')
+    elif action == 'logout':
+        if pick(['Cancel', 'Log out now'], 'Close the session? ',
+                icons=['process-stop', 'system-log-out'], glyph='log-out') == 1:
+            launch(['/usr/bin/uwsm', 'stop'], managed=False)
+    elif action in WINDOW_ACTIONS:
+        result = ipc(window_expression(action, captured, palette=palette))
+        if result == 'NONE':
+            raise CommandError('Focus a window and open the command menu again.')
+        if result == 'STALE':
+            raise CommandError('Focus changed while the menu was open. Open it again on the intended window.')
+        if result == 'MISSING':
+            raise CommandError(MINIMIZE_MISSING)
+        if result != 'APPLIED' and action == 'window.minimize':
+            raise CommandError("This window can't be minimized.")
+        if result != 'APPLIED' and action.startswith(('window.nudge.', 'window.move.')):
+            raise CommandError('The window did not move: it is fullscreen, or already at that edge of the screen.')
+        if result != 'APPLIED' and action.startswith('window.resize.'):
+            raise CommandError('The window was not resized: it is fullscreen, or as small or as large as it goes that way.')
+        if result != 'APPLIED':
+            raise CommandError('The window command was not applied. Leave fullscreen before placing a window.')
+    elif action == 'notes.peek':
+        result = ipc(NOTES_PEEK)
+        if result == 'MISSING':
+            raise CommandError(NOTES_PEEK_MISSING)
+        if result != 'APPLIED':
+            raise CommandError('The notes could not be shown.')
+    elif action == 'window.restore-last':
+        result = ipc(RESTORE_LAST)
+        if result == 'MISSING':
+            raise CommandError(MINIMIZE_MISSING)
+        if result != 'APPLIED':
+            raise CommandError('No minimized window to restore.')
+    elif action and action.startswith('workspace.'):
+        number = int(action.rsplit('.', 1)[1])
+        result = ipc(f'(function() local r=hl.dispatch(hl.dsp.focus({{workspace={number}}})); return r and r.ok==true and "APPLIED" or "REJECTED" end)()')
+        if result != 'APPLIED':
+            raise CommandError('The workspace could not be selected.')
+    elif action and action.startswith('focus.'):
+        direction = action.rsplit('.', 1)[1]
+        result = ipc('(function() local r=hl.dispatch(hl.dsp.focus({direction="' + direction + '"})); return r and r.ok==true and "APPLIED" or "REJECTED" end)()')
+        if result != 'APPLIED':
+            raise CommandError('The neighboring window could not be focused.')
+    elif action == 'reload':
+        try:
+            result = subprocess.run(['/usr/bin/hyprctl', 'reload', 'config-only'],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise CommandError('The desktop configuration could not reload.') from error
+        if result.returncode:
+            raise CommandError('The desktop configuration could not reload.')
+    else:
+        raise CommandError('No executable action is attached to that shortcut.')
+
+
+def lucide_icons():
+    """Load the shared desktop icon mapping without installing a dependency."""
+    global _lucide
+    if _lucide is None:
+        spec = importlib.util.spec_from_file_location('goose_lucide', LUCIDE_FILE)
+        _lucide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_lucide)
+    return _lucide
+
+
+def app_icon(app):
+    """Map installed app metadata to the same Lucide icons as the dock."""
+    identifier = ''
+    try:
+        icon = app.get_icon()
+        if hasattr(icon, 'get_names') and icon.get_names():
+            identifier = clean_text(icon.get_names()[0], 1024)
+        elif hasattr(icon, 'get_file'):
+            identifier = clean_text(icon.get_file().get_path(), 1024)
+    except (CommandError, TypeError, AttributeError, RuntimeError, ValueError):
+        pass
+    return lucide_icons().resolve(identifier, app_id=app.get_id() or '',
+                                  categories=(app.get_categories() or '').split(';'))
+
+
+# Launcher and keyboard-shortcut-guide glyphs. An action Settings also lists uses the glyph
+# Settings gives it (goose-settings main.qml actionMeta); an action that opens an app uses
+# that app's glyph, as the dock does; the rest take their category's, and an unknown
+# category gets "command". The entity glyphs follow goose-style DESIGN: the launcher is the
+# OS mark (goose), a workspace is layers and never layout-grid, a minimized window is
+# minimize-2 (as on the dock and in Alt+Tab), and settings-2 is the Settings app's own glyph
+# (as in the dock), so only Settings uses it.
+ACTION_GLYPHS = {
+    'help.hotkeys': 'keyboard', 'help.commands': 'goose', 'apps.launcher': 'goose',
+    'search.full': 'folder-search', 'mouse.release': 'mouse-pointer-2',
+    'apps.bitwarden': 'bitwarden',
+    'settings.menu': 'settings-2', 'settings.background': 'image', 'settings.audio': 'volume-2',
+    'settings.network': 'wifi', 'settings.display': 'monitor', 'asus.settings': 'cpu',
+    'admin.workspace': 'message-square', 'system.reload': 'refresh-cw', 'system.panel': 'circle-play',
+    'session.logout': 'log-out', 'workspaces.rename': 'pencil', 'workspaces.clear': 'rotate-ccw',
+    'layouts.saved': 'save', 'layouts.menu': 'columns-2', 'window.close': 'x',
+    'window.fullscreen': 'maximize-2', 'window.maximize': 'maximize-2', 'window.split': 'columns-2',
+    'window.minimize': 'minimize-2', 'window.restore-last': 'app-window',
+    'capture.record-toggle': 'video',
+    'capture.record-stop': 'circle-stop', 'capture.settings': 'video', 'capture.record-screen': 'monitor',
+    'capture.replay-toggle': 'rotate-ccw-clock', 'capture.replay-save': 'save', 'capture.replay-menu': 'rotate-ccw-clock',
+    'power.keep-awake-toggle': 'coffee',
+    'audio.speaker-mute': 'volume-x', 'audio.microphone-mute': 'mic-off', 'speech.mute': 'volume-x',
+    'system.taskmanager': 'activity',
+    'system.startup': 'power', 'system.services': 'wrench',
+    'presentation.options': 'sliders-horizontal', 'presentation.mirror': 'cast', 'presentation.freeze': 'circle-pause',
+    'presentation.pdf': 'file-text', 'presentation.zoom-in': 'zoom-in', 'presentation.zoom-out': 'zoom-out',
+    'presentation.zoom-toggle': 'zoom-in', 'presentation.zoom-reset': 'zoom-out',
+    'messages.quick-reply': 'message-circle',
+    'presentation.draw': 'pen-line', 'presentation.spotlight': 'flashlight', 'presentation.keys': 'keyboard',
+}
+ACTION_PREFIX_GLYPHS = (('window.zone.', 'columns-2'), ('window.move.', 'move'), ('window.nudge.', 'move'),
+                        ('webcam.', 'webcam'))
+CATEGORY_GLYPHS = {
+    'help': 'circle-question-mark', 'desktop': 'monitor', 'applications': 'app-window', 'files': 'search', 'share': 'share-2',
+    'settings': 'sliders-horizontal', 'system': 'activity', 'workspaces': 'layers', 'windows': 'app-window',
+    'mouse': 'mouse-pointer-2', 'audio': 'volume-2', 'display': 'sun', 'session': 'lock-keyhole',
+    'power': 'power', 'admin': 'shield', 'capture': 'camera', 'projects': 'goose-folder-projects',
+    'clipboard': 'clipboard', 'presentation': 'presentation', 'voice': 'mic', 'speech': 'speech',
+    'notes': 'notebook-pen', 'images': 'image',
+}
+
+
+def action_icon(item):
+    ident = item.get('id', '')
+    category = item['category'].casefold()
+    glyph = ACTION_GLYPHS.get(ident) or next(
+        (icon for prefix, icon in ACTION_PREFIX_GLYPHS if ident.startswith(prefix)), None)
+    if not glyph and category == 'applications' and item.get('argv'):
+        # The launched program's own glyph (foot: terminal, thunar: folder, zen: globe).
+        glyph = lucide_icons().resolve(Path(item['argv'][0]).name)
+        glyph = None if glyph == 'app-window' else glyph
+    glyph = glyph or CATEGORY_GLYPHS.get(category, 'command')
+    # Through the shared resolver, so a glyph the installed icon set lacks becomes app-window.
+    return lucide_icons().resolve(glyph)
+
+
+def load_gio():
+    """(Gio, the class of its desktop-file apps): GioUnix.DesktopAppInfo where PyGObject has GioUnix
+    (Gio.DesktopAppInfo is deprecated there and warns on every use), Gio.DesktopAppInfo before it.
+    PyGObject itself reads a deprecated GLib name while it loads Gio, which warns once; that is not
+    ours to fix, so only this import goes quiet."""
+    import gi
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', getattr(gi, 'PyGIDeprecationWarning', DeprecationWarning))
+        from gi.repository import Gio
+        try:
+            gi.require_version('GioUnix', '2.0')
+            from gi.repository import GioUnix
+            return Gio, GioUnix.DesktopAppInfo
+        except (ImportError, ValueError, AttributeError):
+            return Gio, Gio.DesktopAppInfo
+
+
+def load_app_keywords(path=None):
+    """{desktop id: [word, ...]} from the overlay file; a missing or damaged file adds nothing."""
+    try:
+        with open(APP_KEYWORDS if path is None else path, 'rb') as handle:
+            raw = handle.read(MAX_CATALOGUE_BYTES + 1)
+        data = json.loads(raw) if len(raw) <= MAX_CATALOGUE_BYTES else {}
+        apps = data.get('apps') if isinstance(data, dict) and data.get('version') == 1 else None
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(apps, dict):
+        return {}
+    return {ident: [word for word in words if isinstance(word, str)]
+            for ident, words in apps.items() if isinstance(ident, str) and isinstance(words, list)}
+
+
+def app_keywords(app, extra=()):
+    """The words an app is found by besides its name: GoOSe's overlay words, the desktop file's
+    Keywords and GenericName, then its Comment. Lowercase, unique, bounded; a name match always
+    outranks them in the launcher."""
+    found = list(extra)
+    try:
+        if app is not None:
+            found += list(app.get_keywords() or [])
+            found += [app.get_generic_name(), app.get_description()]
+    except (AttributeError, TypeError):
+        pass
+    words, seen = [], set()
+    for word in found:
+        if not isinstance(word, str):
+            continue
+        word = ' '.join(word.split()).casefold()
+        if not 1 <= len(word) <= 160 or word in seen or any(unicodedata.category(c).startswith('C') for c in word):
+            continue
+        seen.add(word)
+        words.append(word)
+    return words[:MAX_KEYWORDS]
+
+
+def app_entries():
+    """Keep Gio objects, never parse Exec fields or run desktop-file text ourselves."""
+    try:
+        Gio, desktop = load_gio()
+        entries = []
+        seen = set()
+        overlay = load_app_keywords()
+        for app in Gio.AppInfo.get_all():
+            if not isinstance(app, desktop) or not app.should_show():
+                continue
+            ident = app.get_id()
+            if not ident or ident in seen:
+                continue
+            try:
+                name = clean_text(app.get_display_name(), 160)
+            except CommandError:
+                continue
+            seen.add(ident)
+            entries.append({'kind': 'app', 'value': app, 'label': name + '  ·  App', 'icon': app_icon(app),
+                            'id': ident, 'fields': {'kind': 'app', 'title': name,
+                                                    'keywords': app_keywords(app, overlay.get(ident, ()))}})
+            if len(entries) >= MAX_APPS:
+                break
+        entries.sort(key=lambda entry: entry['label'].casefold())
+        return entries, ''
+    except (ImportError, ValueError, RuntimeError):
+        return [], 'Apps unavailable.'
+
+
+def load_file_search():
+    """Import only the installed fixed local helper, with its existing exclusions."""
+    name = 'xhr1s_launcher_file_search'
+    info = FILE_SEARCH.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o022):
+        raise CommandError('The file-search helper is not a trusted user-owned file.')
+    loader = importlib.machinery.SourceFileLoader(name, str(FILE_SEARCH))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses resolve their module while loading.
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def file_entries():
+    try:
+        search = load_file_search()
+    except (OSError, ImportError, CommandError):
+        return [], 'Files unavailable; apps and actions still work.'
+    try:
+        result = search.scan(search.load_policy(), max_seconds=FILE_SCAN_SECONDS,
+                             max_results=FILE_SCAN_RESULTS, max_visited=15000,
+                             max_path_bytes=1024 * 1024)
+    except (OSError, search.SearchError):
+        return [], 'Files unavailable; apps and actions still work.'
+    entries = [{'kind': 'file', 'value': (search, result, entry),
+                'label': entry.label + ('  ·  Folder' if entry.directory else '  ·  File'),
+                'icon': 'folder' if entry.directory else 'file',
+                'fields': file_fields(entry)}
+               for entry in result.entries]
+    message = ('Files partial; use Find files by name for a longer scan.'
+               if result.incomplete_reasons else '')
+    return entries, message
+
+
+def file_fields(entry):
+    """A home file's name and its folder ("~", "~/Documents/Taxes"); the search is rooted at home."""
+    parts = tuple(entry.parts)
+    name = parts[-1] if parts else entry.label.rstrip('/')
+    return {'kind': 'folder' if entry.directory else 'file', 'title': name,
+            'subtitle': '~/' + '/'.join(parts[:-1]) if len(parts) > 1 else '~'}
+
+
+def action_entry(item):
+    context, combos = shortcut_keys(item['keys'])
+    return {'kind': 'action', 'value': item, 'label': label(item), 'icon': action_icon(item),
+            'fields': {'kind': 'action', 'title': item['title'],
+                       'subtitle': context or display_category(item['category']),
+                       'category': item['category'], 'keys': combos,
+                       'keywords': app_keywords(None, item.get('keywords', ()))}}
+
+
+def collect_entries(commands, *, actions_only=False):
+    entries = [action_entry(item) for item in commands if 'argv' in item or 'action' in item]
+    if actions_only:
+        return entries, ''
+    apps, apps_message = app_entries()
+    files, files_message = file_entries()
+    return entries + apps + files, ' '.join(part for part in (apps_message, files_message) if part)
+
+
+# Spaces are allowed: Steam names its game shortcuts after the game ("From The Depths.desktop").
+APP_ID = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.+ -]{0,250}\.desktop')
+
+
+def open_app(ident):
+    """Start the app a launcher row named by its desktop id, as choosing it in the one-shot launcher
+    does. Only an app the launcher would list (installed, shown) starts; Gio parses its Exec."""
+    if not isinstance(ident, str) or not APP_ID.fullmatch(ident):
+        raise CommandError('Unknown app.')
+    try:
+        _, desktop = load_gio()
+    except (ImportError, ValueError) as error:
+        raise CommandError('Apps unavailable.') from error
+    try:
+        app = desktop.new(ident)
+    except TypeError:               # PyGObject: the constructor found no such desktop file
+        app = None
+    if app is None or not app.should_show():
+        raise CommandError('That app is no longer installed.')
+    execute_entry({'kind': 'app', 'value': app}, [], None)
+
+
+def run_action(ident, commands):
+    """Run the catalogue entry a resident palette row named by its id, as the one-shot menu runs
+    it. A window action applies to the window the palette opened over (desktop_palette_target)."""
+    item = next((item for item in commands if item['id'] == ident), None)
+    if item is None or not ('argv' in item or 'action' in item):
+        raise CommandError('That action is no longer available.')
+    execute(item, commands, None, palette=True)
+
+
+IDENTITY = re.compile(r'([0-9]{1,20}):([0-9]{1,20})')
+
+
+def identity(text):
+    """"<device>:<inode>" -> (device, inode)."""
+    match = IDENTITY.fullmatch(text)
+    if not match:
+        raise CommandError('Unknown file.')
+    return int(match[1]), int(match[2])
+
+
+TOKEN = re.compile(r'[0-9a-f]{32}')
+
+
+def take_file(token):
+    """The home file a resident palette row chose, by the one-time token the palette holds it under:
+    (root, entry, kind, parts). Its path never travels in a command line: uwsm-app's daemon logs
+    every command it starts, the persistent journal keeps it, and a file's name can be private."""
+    path = resident_socket()
+    if not TOKEN.fullmatch(token) or not path:
+        raise CommandError('That file is no longer waiting to open. Choose it again.')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(RESIDENT_SECONDS)
+            connection.connect(path)
+            connection.sendall(json.dumps({'v': 1, 'op': 'file', 'token': token}).encode() + b'\n')
+            with connection.makefile('rb') as replies:
+                reply = json.loads(replies.readline(1 << 20))
+    except (OSError, ValueError) as error:
+        raise CommandError('The launcher did not answer. Choose the file again.') from error
+    held = reply.get('file') if isinstance(reply, dict) else None
+    if (not isinstance(held, dict) or not all(isinstance(held.get(key), str) for key in ('root', 'entry', 'kind'))
+            or held['kind'] not in ('file', 'folder') or not isinstance(held.get('path'), list)
+            or not held['path'] or not all(isinstance(part, str) for part in held['path'])):
+        raise CommandError('That file is no longer waiting to open. Choose it again.')
+    return held['root'], held['entry'], held['kind'], held['path']
+
+
+def open_file(root, entry, kind, parts):
+    """Open a home file or folder a resident palette row named by its path and identity (`entries
+    menu`): only one desktop-file-search lists, by its own checks, unchanged since it was listed
+    (the same home folder, no symlink on the way, the same inode). An executable or a script only
+    shows its folder."""
+    try:
+        search = load_file_search()
+    except (OSError, ImportError) as error:
+        raise CommandError('File search is unavailable.') from error
+    device, inode = identity(entry)
+    try:
+        result, item = search.selection(search.load_policy(), identity(root), parts, device, inode,
+                                        kind == 'folder')
+        search.launch_selection(result, item)
+    except search.SearchError as error:
+        raise CommandError(str(error)) from error
+
+
+def execute_entry(entry, commands, captured):
+    if entry['kind'] == 'action':
+        execute(entry['value'], commands, captured)
+    elif entry['kind'] == 'app':
+        try:
+            if not entry['value'].launch([], None):
+                raise CommandError('The selected app could not start.')
+        except CommandError:
+            raise
+        except Exception as error:
+            raise CommandError('The selected app could not start.') from error
+    elif entry['kind'] == 'file':
+        search, result, item = entry['value']
+        try:
+            # The helper rechecks every path component and the original inode.
+            # Executables/scripts reveal their parent folder, never execute.
+            search.launch_selection(result, item)
+        except search.SearchError as error:
+            raise CommandError(str(error)) from error
+    else:
+        raise CommandError('Unknown launcher entry.')
+
+
+def row_identity(entry):
+    """What the resident launcher runs a row by: an action's catalogue id (run-action), an app's
+    desktop id (open-app), a home file's path parts, device and inode (open-file). The keyboard
+    shortcuts guide's rows only list."""
+    if entry['kind'] == 'action':
+        return {'id': entry['value']['id']}
+    if entry['kind'] == 'app':
+        return {'id': entry['id']}
+    if entry['kind'] == 'file':
+        item = entry['value'][2]
+        return {'path': list(item.parts), 'dev': item.device, 'ino': item.inode}
+    return {}
+
+
+def payload_entry(entry):
+    """One launcher row: the label (its search text, and the display fallback an older
+    launcher parses) plus the structured fields a current launcher shows as they are
+    (title, subtitle, category, keys, kind, and context: "In Swayimg" for keys that work
+    only inside one app), and its identity. Empty fields stay out of the file."""
+    row = {'label': entry['label'], 'icon': entry.get('icon', 'app-window')}
+    row.update((key, value) for key, value in entry.get('fields', {}).items() if value)
+    row.update(row_identity(entry))
+    return row
+
+
+def launcher_payload(entries, message='', *, placeholder=PLACEHOLDERS['menu'], mode='menu'):
+    """GOOSE_PICKER_DATA for the launcher. mode is menu, apps, actions or keys; in keys mode
+    the launcher is the keyboard shortcuts guide, which only lists them. With file rows, root is
+    the home folder's identity at the scan (open-file --root)."""
+    payload = {'mode': mode, 'placeholder': placeholder, 'message': message,
+               'entries': [payload_entry(entry) for entry in entries]}
+    root = next((entry['value'][1].root_identity for entry in entries if entry['kind'] == 'file'), None)
+    if root:
+        payload['root'] = list(root)
+    return payload
+
+
+def entries_payload(mode, commands):
+    """`entries <mode>`: the rows the resident launcher lists in that mode, as the one-shot
+    launcher lists them."""
+    if mode == 'apps':
+        entries, message = app_entries()
+    elif mode == 'keys':
+        entries, message = shortcut_entries(commands), ''
+    else:
+        entries, message = collect_entries(commands, actions_only=mode == 'actions')
+    return launcher_payload(entries, message, placeholder=PLACEHOLDERS[mode], mode=mode)
+
+
+DIGEST = re.compile(r'[0-9a-f]{40}')
+
+
+def entries_text(mode, commands, unless=None):
+    """`entries <mode>` as printed: the payload with its digest first. When `unless` is that digest
+    (the resident has this very list), only {"mode", "digest", "unchanged": true}: the menu's
+    2 MB never travels, or is parsed, for nothing."""
+    text = json.dumps(entries_payload(mode, commands), ensure_ascii=False)
+    digest = hashlib.sha1(text.encode()).hexdigest()
+    if unless == digest:
+        return json.dumps({'mode': mode, 'digest': digest, 'unchanged': True})
+    return '{"digest": "' + digest + '", ' + text[1:]
+
+
+def unfolding_pick(entries, message, *, placeholder=PLACEHOLDERS['menu'], mode='menu'):
+    """Render locally; only return an index to the existing trusted handlers."""
+    if not entries:
+        return None
+    with tempfile.TemporaryDirectory(prefix='goose-launcher-', dir=os.environ.get('XDG_RUNTIME_DIR')) as work:
+        data = Path(work) / 'entries.json'
+        data.write_text(json.dumps(launcher_payload(entries, message, placeholder=placeholder, mode=mode)))
+        env = dict(os.environ, GOOSE_PICKER_DATA=str(data))
+        try:
+            result = subprocess.run(['/usr/bin/quickshell', '--no-duplicate', '--path',
+                                     str(HOME / '.local/lib/goose-launcher/main.qml')],
+                                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as error:
+            raise LauncherUnavailable('The command menu could not open.') from error
+        # The answer counts first, even when Quickshell then exits non-zero (a crash while it
+        # tears down): the user has chosen, or closed the launcher. Without one, a non-zero
+        # exit means it could not start (a configuration that fails to load); an instance
+        # that is already open makes this one exit at once with 0: nothing to do then.
+        answer = re.search(r'GOOSE_PICK:(-?\d+)\b', result.stdout or '')
+        if answer is None:
+            if result.returncode:
+                raise LauncherUnavailable('The command menu could not open.')
+            return None
+        index = int(answer[1])
+        return index if 0 <= index < len(entries) else None
+
+
+def show_menu(commands, *, actions_only=False, apps_only=False):
+    captured = None
+    mode = 'apps' if apps_only else 'actions' if actions_only else 'menu'
+    if apps_only:
+        entries, message = app_entries()
+    else:
+        try:
+            captured = capture_window()
+        except CommandError:
+            captured = None  # App launch and help still work without window-control IPC.
+        entries, message = collect_entries(commands, actions_only=actions_only)
+    chosen = unfolding_pick(entries, message, placeholder=PLACEHOLDERS[mode], mode=mode)
+    if chosen is not None:
+        execute_entry(entries[chosen], commands, captured)
+
+
+def resident_socket():
+    """The resident launcher's socket (GOOSE_PICK_SOCKET for checks, as goose-pick)."""
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    return os.environ.get('GOOSE_PICK_SOCKET') or (
+        os.path.join(runtime, 'goose-launcher', 'launcher.sock') if runtime else None)
+
+
+def open_resident(mode):
+    """Open the resident launcher in this mode (menu, apps, actions, keys), as its key does; True
+    once it acknowledged. menu and actions first leave the focused window in the compositor
+    (desktop_palette_target), which window actions chosen there must still match. False (no
+    resident, no answer, no capture): the one-shot launcher opens instead."""
+    path = resident_socket()
+    if not path:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(RESIDENT_SECONDS)
+            connection.connect(path)
+            if mode in ('menu', 'actions'):
+                target_palette()
+            until = int((time.time() + RESIDENT_LATE) * 1000)
+            connection.sendall(json.dumps({'v': 1, 'op': 'open', 'mode': mode, 'until': until}).encode() + b'\n')
+            with connection.makefile('rb') as replies:
+                reply = json.loads(replies.readline(4096))
+    except (OSError, ValueError, CommandError):
+        return False
+    return isinstance(reply, dict) and reply.get('ack') is True
+
+
+def show(mode, commands):
+    """The one-shot launcher in this mode, as before the resident launcher served it."""
+    if mode == 'keys':
+        show_keys(commands)
+    else:
+        show_menu(commands, apps_only=mode == 'apps', actions_only=mode == 'actions')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--notify-errors', action='store_true')
+    sub = parser.add_subparsers(dest='mode', required=True)
+    sub.add_parser('menu', help='Search installed apps, visible home filenames and desktop actions')
+    sub.add_parser('apps', help='Search installed apps only')
+    sub.add_parser('actions', help='Search desktop actions only')
+    sub.add_parser('keys', help='Keyboard shortcuts: a searchable guide that only lists them')
+    entries_parser = sub.add_parser('entries', help="Print the resident launcher's rows as JSON")
+    entries_parser.add_argument('list', choices=['apps', 'menu', 'actions', 'keys'])
+    entries_parser.add_argument('--unless', metavar='DIGEST', help='only say "unchanged" when the rows still have this digest')
+    open_parser = sub.add_parser('open-app', help='Start an app by its desktop id (the resident launcher)')
+    open_parser.add_argument('ident')
+    run_parser = sub.add_parser('run-action', help='Run a catalogue entry by its id (the resident launcher)')
+    run_parser.add_argument('ident')
+    file_parser = sub.add_parser('open-file', help='Open a listed home file or folder by its path and identity '
+                                                    '(the resident launcher)')
+    file_parser.add_argument('--token', help='the one-time token the resident launcher holds the chosen file under')
+    file_parser.add_argument('--root', help="the home folder's <device>:<inode> at the scan")
+    file_parser.add_argument('--entry', help="the file's <device>:<inode>")
+    file_parser.add_argument('--kind', choices=['file', 'folder'])
+    file_parser.add_argument('parts', nargs='*', help='its path under home, one argument per name (after --)')
+    listing = sub.add_parser('list', help='Print the static command catalogue')
+    listing.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        if args.mode == 'entries':
+            commands = [] if args.list == 'apps' else load_catalogue()
+            unless = args.unless if args.unless and DIGEST.fullmatch(args.unless) else None
+            print(entries_text(args.list, commands, unless))
+        elif args.mode == 'open-app':
+            open_app(args.ident)
+        elif args.mode == 'run-action':
+            run_action(args.ident, load_catalogue())
+        elif args.mode == 'open-file':
+            # The resident launcher sends a token; the path form is for older ones (and checks).
+            if args.token is not None and not (args.root or args.entry or args.kind or args.parts):
+                open_file(*take_file(args.token))
+            elif args.token is None and args.root and args.entry and args.kind and args.parts:
+                open_file(args.root, args.entry, args.kind, args.parts)
+            else:
+                raise CommandError('Unknown file.')
+        elif args.mode in PLACEHOLDERS:
+            # The resident launcher opens at once; without it, the one-shot launcher as before.
+            if not open_resident(args.mode):
+                show(args.mode, [] if args.mode == 'apps' else load_catalogue())
+        elif args.json:
+            print(json.dumps({'version': 1, 'commands': load_catalogue()}, ensure_ascii=False, indent=2))
+        else:
+            print('\n'.join(label(item) for item in load_catalogue()))
+        return 0
+    except CommandError as error:
+        print('Desktop commands: ' + str(error), file=sys.stderr)
+        if args.notify_errors:
+            try:
+                subprocess.run(['/usr/bin/notify-send', '--app-name=Desktop commands', '--',
+                                'Desktop commands', str(error)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=3, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

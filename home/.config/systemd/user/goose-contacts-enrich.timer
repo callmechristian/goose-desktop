@@ -1,0 +1,12 @@
+[Unit]
+Description=Look for new contact details every six hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+Persistent=true
+RandomizedDelaySec=5min
+AccuracySec=1min
+Unit=goose-contacts-enrich.service
+
+[Install]
+WantedBy=timers.target

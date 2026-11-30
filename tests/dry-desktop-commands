@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""desktop-commands as the resident launcher runs it, for the launcher's integration check
+(GOOSE_LAUNCHER_COMMANDS points here): the repo's own desktop-commands, file search and command
+catalogue, with every process they would start recorded instead of run. Nothing launches, opens,
+notifies or reaches Hyprland.
+
+- `entries <mode>` prints the real payload. DRY_HOME is the home folder whose files it lists
+  (read only); without it, the user's own home. DRY_REAL_HOME=1 also lists the user's own apps
+  (their ~/.local/share/applications), read only.
+- open-app, run-action and open-file check what they are given as desktop-commands does (the app
+  is installed and shown, the catalogue entry runs something, the file passes open-file's
+  validation), then only record what would have started: Gio's launch as ["gio-launch", <id>],
+  every other process by its argv. hyprctl answers "APPLIED" (SET for the palette's target),
+  goose-pick answers cancel (2), everything else succeeds.
+- The resident launcher's socket (menu|apps|actions|keys open it, open-file --token asks it for the
+  chosen file) is reached only in a private runtime folder: with the session's own XDG_RUNTIME_DIR
+  and no GOOSE_PICK_SOCKET, the socket is one that does not exist, so a palette never opens.
+- Each call appends {"argv", "status", "ran"} as one JSON line to $DRY_LOG.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+import tempfile
+import types
+
+ROOT = Path(__file__).resolve().parents[1]
+# Nothing compiled is written next to the repo's files (this runs under -I, which ignores
+# PYTHONDONTWRITEBYTECODE).
+sys.dont_write_bytecode = True
+ran = []
+
+SESSION_RUNTIME = '/run/user/%d' % os.getuid()
+if (not os.environ.get('GOOSE_PICK_SOCKET')
+        and os.path.normpath(os.environ.get('XDG_RUNTIME_DIR') or SESSION_RUNTIME) == SESSION_RUNTIME):
+    os.environ['GOOSE_PICK_SOCKET'] = os.path.join(tempfile.gettempdir(), 'dry-desktop-commands-%d.no-socket' % os.getpid())
+
+if os.environ.get('DRY_REAL_HOME'):
+    # Gio reads the user's own desktop files (hidden apps included) from their home.
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    os.environ['HOME'] = home
+    os.environ['XDG_DATA_HOME'] = os.path.join(home, '.local/share')
+    os.environ['XDG_CONFIG_HOME'] = os.path.join(home, '.config')
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def run(argv, **kwargs):
+    argv = [str(arg) for arg in argv]
+    ran.append(argv)
+    out, status = '', 0
+    if argv[0] == '/usr/bin/hyprctl':
+        out = 'SET' if len(argv) > 2 and argv[2] == dc.PALETTE_TARGET else 'APPLIED'
+    elif argv[0] == str(dc.GOOSE_PICK):
+        status = 2
+    return subprocess.CompletedProcess(argv, status, stdout=out if kwargs.get('text') else out.encode(),
+                                       stderr='' if kwargs.get('text') else b'')
+
+
+def popen(argv, **kwargs):
+    ran.append([str(arg) for arg in argv])
+    return types.SimpleNamespace(pid=0, returncode=None)
+
+
+RECORDED = types.SimpleNamespace(run=run, Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+                                 STDOUT=subprocess.STDOUT, CompletedProcess=subprocess.CompletedProcess,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+
+dc = load('desktop_commands_dry', ROOT / 'home/.local/bin/desktop-commands')
+dc.CATALOGUE = ROOT / 'home/.local/share/xhr1s-desktop/commands.json'
+dc.FILE_SEARCH = ROOT / 'home/.local/bin/desktop-file-search'
+dc.LUCIDE_FILE = ROOT / 'home/.local/lib/goose-style/lucide.py'
+dc.GOOSE_PICK = ROOT / 'home/.local/bin/goose-pick'
+dc.subprocess = RECORDED
+load_file_search = dc.load_file_search
+
+
+def dry_file_search():
+    search = load_file_search()
+    search.subprocess = RECORDED
+    if os.environ.get('DRY_HOME'):
+        policy = search.load_policy
+        search.load_policy = lambda: policy(home=os.environ['DRY_HOME'])
+    return search
+
+
+dc.load_file_search = dry_file_search
+execute_entry = dc.execute_entry
+
+
+def dry_execute_entry(entry, commands, captured):
+    if entry['kind'] == 'app':
+        ran.append(['gio-launch', entry['value'].get_id()])     # Gio starts apps itself
+        return
+    execute_entry(entry, commands, captured)
+
+
+dc.execute_entry = dry_execute_entry
+
+
+def main(argv):
+    status = dc.main(argv)
+    log = os.environ.get('DRY_LOG')
+    if log:
+        with open(log, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps({'argv': argv, 'status': status, 'ran': ran}, ensure_ascii=False) + '\n')
+    return status
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

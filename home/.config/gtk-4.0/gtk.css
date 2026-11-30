@@ -1,0 +1,9 @@
+
+/* GoOSe shared desktop styles. */
+@import url("../goose/gtk-tooltips.css");
+
+/* Shared native context menus. */
+@import url("../goose/gtk4-menus.css");
+
+/* GoOSe colours for GTK 4 and libadwaita apps. Last, so the menus sheet's values stay authoritative. */
+@import url("../goose/gtk4-colours.css");

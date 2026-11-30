@@ -1,0 +1,14 @@
+singleton Style 1.0 Style.qml
+GooseIcon 1.0 GooseIcon.qml
+Action 1.0 Action.qml
+Toggle 1.0 Toggle.qml
+SettingRow 1.0 SettingRow.qml
+HardwarePage 1.0 HardwarePage.qml
+DisplayPage 1.0 DisplayPage.qml
+LevelControl 1.0 LevelControl.qml
+DeviceChoice 1.0 DeviceChoice.qml
+SpeechPage 1.0 SpeechPage.qml
+AppsPage 1.0 AppsPage.qml
+SkeletonRow 1.0 SkeletonRow.qml
+BackgroundsGroup 1.0 BackgroundsGroup.qml
+singleton GooseMetrics 1.0 GooseMetrics.qml

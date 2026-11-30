@@ -1,0 +1,467 @@
+#!/usr/bin/python3 -I
+"""Drawing on screen, the laser pointer, the spotlight and shortcut keys on screen, for presenting.
+
+    desktop-present-overlay [--notify-errors] COMMAND
+      ink on|off|toggle          drawing on screen (Super+Shift+I starts it; then the goose-ink keys)
+      ink tool TOOL              pen, highlighter, arrow, rect, laser, spotlight or eraser; starts drawing
+      ink color COLOR            ember, red, yellow or white
+      ink undo|clear             the drawing's last change, or all of it
+      keys on|off|toggle         shortcut keys on screen (Super+Shift+K)
+      spotlight on|off|toggle    the spotlight (one of the drawing tools)
+      status [--json]            what shows
+      quit [--if-idle]           everything off, and the overlay ends (desktop-presentation runs it when presenting
+                                 ends; the overlay itself after 10 idle minutes, with --if-idle)
+
+The overlay is a Quickshell instance of its own, ~/.local/lib/goose-present-overlay/shell.qml. This helper starts it
+when something turns on, through uwsm-app (an app scope of its own, never a child of the caller; nothing private is in
+its command line) and without waiting for that launch, which becomes the overlay itself; it then finds the overlay by
+its exact config path in `quickshell list --all --json`, calls its IPC target by pid (never --path: Quickshell's
+by-path index can name another config's instance) and ends it with SIGKILL by pid (never `quickshell kill`), after
+asking it to switch everything off so the compositor's side is left clean.
+
+State: $XDG_RUNTIME_DIR/desktop-present-overlay/status.json (0700 directory, 0600 file), which the overlay rewrites
+atomically on every change (an atomic write keeps the mode of the file this helper creates first):
+    {"version": 1, "running": bool, "pid": int|null, "screen": str|null,
+     "ink": {"active": bool, "tool": TOOL, "color": COLOR}, "keys": {"active": bool},
+     "spotlight": {"active": bool}, "updated_at": epoch}
+The last tool and colour stay in it while the overlay is not running, and a new overlay starts with them (never with
+the eraser or the spotlight: a new drawing is empty, and the spotlight has its own switch). A file that still says the
+overlay runs when it does not (it crashed, or was ended in the Task Manager) is put right by any command.
+Exit status: 0 done (also when there was nothing to switch off), 1 failed, 2 usage."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+STATE = RUNTIME / 'desktop-present-overlay'
+STATUS = STATE / 'status.json'
+LOCK = STATE / 'cli.lock'
+CONFIG = Path('/home/xhr1s/.local/lib/goose-present-overlay/shell.qml')
+QUICKSHELL = '/usr/bin/quickshell'
+UWSM_APP = '/usr/bin/uwsm-app'
+NOTIFY_SEND = '/usr/bin/notify-send'
+TARGET = 'presentOverlay'
+# The app scope's name (uwsm app -a): the overlay's, not env's.
+APP_ID = 'goose-present-overlay'
+# No crash dialog, no hot reload of a running talk's overlay when its files change, no reload popup.
+OVERLAY = ['/usr/bin/env', 'QS_DISABLE_CRASH_HANDLER=1', 'QS_DISABLE_FILE_WATCHER=1', 'QS_NO_RELOAD_POPUP=1',
+           QUICKSHELL, '--no-duplicate', '--path', str(CONFIG)]
+START_TIMEOUT = 12.0
+IPC_TIMEOUT = 4.0
+POLL = 0.05
+MAX_STATUS = 32768
+TOOLS = ('pen', 'highlighter', 'arrow', 'rect', 'laser', 'spotlight', 'eraser')
+# The tools a drawing starts with (Ink.js startTool).
+START_TOOLS = ('pen', 'highlighter', 'arrow', 'rect', 'laser')
+COLORS = ('ember', 'red', 'yellow', 'white')
+TOOL_WORDS = {'pen': 'the pen', 'highlighter': 'the highlighter', 'arrow': 'arrows', 'rect': 'rectangles',
+              'eraser': 'the eraser'}
+SWITCHES = ('on', 'off', 'toggle')
+
+
+class OverlayError(Exception):
+    pass
+
+
+def environment():
+    keep = {'HOME', 'USER', 'LOGNAME', 'LANG', 'WAYLAND_DISPLAY', 'DISPLAY', 'XDG_RUNTIME_DIR',
+            'DBUS_SESSION_BUS_ADDRESS', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+            'XDG_STATE_HOME', 'XDG_CACHE_HOME'}
+    env = {key: value for key, value in os.environ.items() if key in keep}
+    env['PATH'] = '/usr/bin'
+    # Without a UTF-8 locale Quickshell prints a warning on stdout, ahead of what it lists; a caller's LC_ALL=C
+    # would outrank LANG. Nothing the overlay shows depends on the locale.
+    env['LC_ALL'] = 'C.UTF-8'
+    # Quickshell lists its instances, and uwsm-app finds its daemon, in the runtime folder: keep it for a
+    # caller that cleared its environment.
+    env.setdefault('XDG_RUNTIME_DIR', str(RUNTIME))
+    return env
+
+
+def run(argv, timeout):
+    try:
+        return subprocess.run(argv, env=environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except FileNotFoundError as error:
+        raise OverlayError('Quickshell or uwsm-app is missing.') from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise OverlayError("It didn't respond. Try again.") from error
+
+
+# ---- State
+
+def private_dir():
+    STATE.mkdir(mode=0o700, parents=False, exist_ok=True)
+    info = STATE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OverlayError("Its state folder isn't private.")
+
+
+def blank_status():
+    return {'version': 1, 'running': False, 'pid': None, 'screen': None,
+            'ink': {'active': False, 'tool': 'pen', 'color': 'ember'}, 'keys': {'active': False},
+            'spotlight': {'active': False}, 'updated_at': 0}
+
+
+def valid_status(value):
+    """The status as the overlay writes it, or None. Unknown keys are ignored; the known ones must be right."""
+    if not isinstance(value, dict) or value.get('version') != 1:
+        return None
+    ink, keys, spot = value.get('ink'), value.get('keys'), value.get('spotlight')
+    if not (isinstance(ink, dict) and isinstance(keys, dict) and isinstance(spot, dict)):
+        return None
+    if type(ink.get('active')) is not bool or ink.get('tool') not in TOOLS or ink.get('color') not in COLORS:
+        return None
+    if type(keys.get('active')) is not bool or type(spot.get('active')) is not bool:
+        return None
+    if type(value.get('running')) is not bool:
+        return None
+    pid = value.get('pid')
+    if pid is not None and (type(pid) is not int or pid < 1):
+        return None
+    screen = value.get('screen')
+    if screen is not None and (not isinstance(screen, str) or len(screen) > 64):
+        return None
+    return {'version': 1, 'running': value['running'], 'pid': pid, 'screen': screen,
+            'ink': {'active': ink['active'], 'tool': ink['tool'], 'color': ink['color']},
+            'keys': {'active': keys['active']}, 'spotlight': {'active': spot['active']},
+            'updated_at': value.get('updated_at') if type(value.get('updated_at')) is int else 0}
+
+
+def read_status():
+    """The status file's contents (validated), or None."""
+    try:
+        fd = os.open(STATUS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_STATUS:
+            return None
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            value = json.loads(source.read(MAX_STATUS + 1) or b'null')
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return valid_status(value)
+
+
+def write_status(value):
+    """Atomically, 0600."""
+    private_dir()
+    data = json.dumps(value, sort_keys=True) + '\n'
+    fd, temporary = tempfile.mkstemp(prefix='.status-', dir=STATE)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as target:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, STATUS)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def stopped_status(previous):
+    """Not running, nothing on, the last tool (one a drawing starts with) and colour kept."""
+    value = blank_status()
+    if previous:
+        if previous['ink']['tool'] in START_TOOLS:
+            value['ink']['tool'] = previous['ink']['tool']
+        value['ink']['color'] = previous['ink']['color']
+    value['updated_at'] = int(time.time())
+    return value
+
+
+def shows(status):
+    """Whether the status says the overlay runs or shows anything."""
+    return status['running'] or status['ink']['active'] or status['keys']['active'] or status['spotlight']['active']
+
+
+class Locked:
+    """One helper at a time (two quick presses must not start two overlays)."""
+    def __enter__(self):
+        private_dir()
+        self.fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        deadline = time.monotonic() + START_TIMEOUT + 5
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    os.close(self.fd)
+                    raise OverlayError('Still busy with the last request. Try again.')
+                time.sleep(POLL)
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+# ---- The instance
+
+def instances():
+    """The pids of running overlays: instances whose config file is exactly the overlay's."""
+    result = run([QUICKSHELL, 'list', '--all', '--json'], 5)
+    if result.returncode != 0:
+        return []
+    # The listing is a JSON array from its first line that opens one. A warning may come first, and without an
+    # array ("No running instances.", maybe after a warning) there is none.
+    lines = result.stdout.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith('[')), None)
+    if start is None:
+        return []
+    try:
+        listed = json.loads('\n'.join(lines[start:]))
+    except ValueError:
+        return []
+    if not isinstance(listed, list):
+        return []
+    wanted = os.path.realpath(CONFIG)
+    return [item['pid'] for item in listed if isinstance(item, dict)
+            and type(item.get('pid')) is int and item['pid'] > 1 and isinstance(item.get('config_path'), str)
+            and os.path.isabs(item['config_path']) and os.path.realpath(item['config_path']) == wanted]
+
+
+def answering(pid):
+    result = run([QUICKSHELL, 'ipc', '--pid', str(pid), 'show'], IPC_TIMEOUT)
+    return result.returncode == 0 and any(line.split()[:2] == ['target', TARGET] for line in result.stdout.splitlines())
+
+
+def call(pid, function, *args):
+    """The overlay's answer (its status), or OverlayError."""
+    result = run([QUICKSHELL, 'ipc', '--pid', str(pid), 'call', TARGET, '--', function, *args], IPC_TIMEOUT)
+    try:
+        value = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+    except (ValueError, IndexError):
+        value = None
+    status = valid_status(value)
+    if status is None:
+        raise OverlayError("It didn't respond. Try again.")
+    if isinstance(value.get('error'), str):
+        status['error'] = value['error']
+    return status
+
+
+def launch_command():
+    """The overlay's command line: in an app scope of its own when uwsm-app is there (outside a uwsm session, on
+    its own)."""
+    if os.access(UWSM_APP, os.X_OK):
+        return [UWSM_APP, '-a', APP_ID, '--'] + OVERLAY
+    return list(OVERLAY)
+
+
+def spawn(argv):
+    """`argv` started and not waited for, in a session of its own (so it outlives this helper and its caller), its
+    output going nowhere (a pipe would stay open for as long as the overlay runs)."""
+    return subprocess.Popen(argv, env=environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def launch():
+    """The overlay, started; the process that starts it, which start() watches only for an early failure.
+    Never waited for: uwsm-app hands its own process over to the overlay (it ends in `exec systemd-run --user
+    --scope ... -- COMMAND`, and a scope's command runs in that same process), so it ends only when the overlay
+    does."""
+    try:
+        return spawn(launch_command())
+    except OSError as error:
+        raise OverlayError("Couldn't start. Try again.") from error
+
+
+def running():
+    """The pid of the running overlay, or None. (One that is listed but has not registered its IPC yet only exists
+    while a start is under way, and starts hold the lock.)"""
+    pids = instances()
+    return pids[0] if pids else None
+
+
+def start(previous):
+    """A new overlay, started with the last tool and colour; its pid once it answers."""
+    # The overlay rewrites this file atomically, which keeps its 0600.
+    write_status(stopped_status(previous))
+    child = launch()
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        for pid in instances():
+            if answering(pid):
+                if previous:
+                    call(pid, 'prefs', previous['ink']['tool'], previous['ink']['color'])
+                return pid
+        # A launch that failed (uwsm-app's daemon did not answer, the overlay did not load) has ended with an error;
+        # one that ended well found an overlay already there (--no-duplicate), which the next look finds.
+        if child.poll() not in (None, 0):
+            raise OverlayError("Couldn't start. Try again.")
+        time.sleep(POLL * 2)
+    raise OverlayError("Couldn't start. Try again.")
+
+
+PROC = Path('/proc')
+
+
+def is_overlay(pid):
+    """Whether `pid` is still this user's overlay: its command line names the overlay's config (a pid the system
+    gave to something else since is never signalled)."""
+    try:
+        path = PROC / str(pid)
+        if path.stat().st_uid != os.getuid():
+            return False
+        return str(CONFIG).encode() in (path / 'cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return False
+
+
+def end(pid):
+    """Everything off (the compositor's submap and feeds with it), then SIGKILL by pid, and wait until it is gone."""
+    try:
+        call(pid, 'quit')
+    except OverlayError:
+        pass
+    if not is_overlay(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and is_overlay(pid):
+        time.sleep(POLL)
+
+
+# ---- Commands
+
+def command(args):
+    """Run one command; the status afterwards. A running overlay takes the command as it is (it knows what a
+    toggle means); without one, switching something off is already done, and anything else starts one."""
+    previous = read_status()
+    pid = running()
+    if not pid and previous and shows(previous) and not is_overlay(previous['pid']):
+        # No overlay runs, whatever the file says (it crashed, or was ended in the Task Manager): from now on the
+        # file says so, so its readers (the present menu) never offer to stop what is gone.
+        previous = stopped_status(previous)
+        write_status(previous)
+    if args.area == 'status':
+        if pid:
+            return call(pid, 'status')
+        if previous:
+            return previous
+        status = stopped_status(None)
+        write_status(status)
+        return status
+    if args.area == 'quit':
+        if pid:
+            if args.if_idle:
+                now = call(pid, 'status')
+                if now['ink']['active'] or now['keys']['active']:
+                    return now
+            end(pid)
+        status = stopped_status(read_status() or previous)
+        write_status(status)
+        return status
+    action = args.action
+    if args.area == 'ink' and action == 'color' and not pid:
+        status = stopped_status(previous)
+        status['ink']['color'] = args.value
+        write_status(status)
+        return status
+    if not pid and action in ('off', 'undo', 'clear'):
+        return previous or stopped_status(None)
+    if not pid:
+        pid = start(previous)
+        if action == 'toggle':
+            action = 'on'
+    if args.area == 'ink' and action in ('tool', 'color'):
+        return call(pid, action, args.value)
+    if args.area == 'ink' and action in ('undo', 'clear'):
+        return call(pid, action)
+    return call(pid, args.area, action)
+
+
+def describe(status):
+    if not status.get('running'):
+        return 'Off'
+    parts = []
+    ink = status['ink']
+    if status['spotlight']['active']:
+        parts.append('Spotlight on')
+    elif ink['active'] and ink['tool'] == 'laser':
+        parts.append('Laser pointer in ' + ink['color'])
+    elif ink['active']:
+        parts.append('Drawing with ' + TOOL_WORDS[ink['tool']] + ' in ' + ink['color'])
+    if status['keys']['active']:
+        parts.append('Shortcut keys on')
+    return ' · '.join(parts) or 'Off'
+
+
+TITLES = {'ink': 'Drawing on screen', 'keys': 'Shortcut keys on screen', 'spotlight': 'Spotlight', 'status': 'Presenting',
+          'quit': 'Presenting'}
+
+
+def notify_command(title, message):
+    """The notification for a failure. App name Presenting and category goose.presenting: goose-notify lets exactly these
+    through in presentation mode, which hides every other banner while presenting, the overlay's own use. Its words
+    are fixed, never private."""
+    return [NOTIFY_SEND, '--app-name=Presenting', '--category=goose.presenting', '--icon=presentation',
+            '--expire-time=6000', '--', title, message]
+
+
+def notify(title, message):
+    try:
+        subprocess.run(notify_command(title, message), env=environment(), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def parser():
+    top = argparse.ArgumentParser(prog='desktop-present-overlay', description=__doc__.split('\n')[0])
+    top.add_argument('--notify-errors', action='store_true', help='also show a failure as a notification')
+    areas = top.add_subparsers(dest='area', required=True)
+    ink = areas.add_parser('ink', help='drawing on screen')
+    ink_actions = ink.add_subparsers(dest='action', required=True)
+    for name in SWITCHES + ('undo', 'clear'):
+        ink_actions.add_parser(name)
+    ink_actions.add_parser('tool').add_argument('value', choices=TOOLS)
+    ink_actions.add_parser('color').add_argument('value', choices=COLORS)
+    for area in ('keys', 'spotlight'):
+        areas.add_parser(area).add_argument('action', choices=SWITCHES)
+    areas.add_parser('status').add_argument('--json', action='store_true')
+    areas.add_parser('quit').add_argument('--if-idle', action='store_true')
+    return top
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    if args.area == 'ink' and not hasattr(args, 'value'):
+        args.value = None
+    if args.area not in ('quit',) and not hasattr(args, 'if_idle'):
+        args.if_idle = False
+    try:
+        with Locked():
+            status = command(args)
+    except OverlayError as error:
+        print('Presenting overlay: ' + str(error), file=sys.stderr)
+        if args.notify_errors:
+            notify(TITLES.get(args.area, 'Presenting'), str(error))
+        return 1
+    if status.get('error'):
+        print('Presenting overlay: ' + status['error'], file=sys.stderr)
+        return 1
+    if args.area == 'status' and args.json:
+        print(json.dumps(status, sort_keys=True))
+    elif args.area == 'status':
+        print(describe(status))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
