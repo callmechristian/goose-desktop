@@ -1,56 +1,122 @@
 # GoOSe desktop
 
-GoOSe is an AI-first Linux desktop built on Hyprland and Quickshell, with its own agent wired into the shell:
-one key opens a chat with it, your voice can reach it, and it can read and write your notes. This repository is
-the desktop half: the Hyprland config (written in Lua), the Quickshell shell and resident apps, the `desktop-*`
-and `goose-*` commands, the Python modules behind them, the user systemd units and the deploy tool.
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-It is a personal desktop shared as a reference, not a supported distribution. It is shaped for one laptop and
-one person, many paths are hard-coded to that home directory, and nothing here is packaged or meant to be
-installed as is.
+![GoOSe desktop: a wallpaper, the dock, the agent sidebar and the command palette](docs/images/hero.webp)
 
-## What is interesting in here
+GoOSe is an AI-first Linux desktop built on Hyprland and Quickshell, with its own agent wired into the shell: one
+key opens a chat with it, your voice can reach it, and it can read and write your notes. This repository is the
+desktop half: the Hyprland config (written in Lua), the Quickshell shell and resident apps, the `desktop-*` and
+`goose-*` commands, the Python modules behind them, the user systemd units and the deploy tool.
 
-**The agent, built into the shell.** The agent runtime itself (`~/goose-agent`) is a separate repository and is
-not included. This repo is everything around it:
+It is a personal desktop shared as a reference, not a supported distribution. It is shaped for one laptop and one
+person, many paths are hard-coded to that home directory, and nothing here is packaged or meant to be installed as
+is.
 
-- `Super+A` opens the chat sidebar (`desktop-agent`), `Super+Shift+A` dictates straight to the agent,
-  `Super+Ctrl+A` starts a hands-free, turn-based voice conversation (`xhr1s-live-talk`), and `Super+Ctrl+S` reads
-  the selected text aloud.
-- The Notes app gives the agent bounded, journalled operations instead of file access
-  (`goose-notes/agent_api.py`): read, append, replace, create, and trash to the system Trash.
-- User units for the agent's service, a quiet health observer (`goose-steward`), a nightly review job that finds,
-  fixes, proves and ships improvements (`goose-review`), and a metrics collector for agent runs (`goose-insights`).
+Every picture below is an offscreen render of the real QML, run against invented data: a scratch home folder, made-up
+people and files, a synthetic process list. The contacts picture also runs the real backend. The wallpaper and the
+photos are generated placeholder images.
 
-**Voice that stays local.** Dictation records only when asked, transcribes offline and delivers the text with
-guards (`xhr1s-dictation`). Speech playback is local with immediate stop and mute keys (`xhr1s-speech`). In a live
-talk session the microphone and audio files never leave the machine; only the corrected transcript is sent.
+## A tour
+
+### Talk to the desktop
+
+<img src="docs/images/agent-sidebar.webp" alt="The agent chat sidebar" width="420" align="right">
+
+`Super+A` opens the chat sidebar (`desktop-agent`), `Super+Shift+A` dictates straight to the agent, `Super+Ctrl+A`
+starts a hands-free, turn-based voice conversation (`xhr1s-live-talk`), and `Super+Ctrl+S` reads the selected text
+aloud.
+
+The agent runtime itself (`~/goose-agent`, with the sidebar's own QML) is a separate repository and is not
+included. This repo is everything around it: the shared component kit the sidebar is drawn with, the commands that
+open and steer it, and the user units for the agent's service, a quiet health observer (`goose-steward`), a nightly
+review job that finds, fixes, proves and ships improvements (`goose-review`), and a metrics collector for agent
+runs (`goose-insights`).
+
+<br clear="all">
+
+### A voice indicator that is a piece of light
+
+![The voice orb at rest, listening, thinking and speaking](docs/images/voice-orb.webp)
+
+`VoiceOrb` (`home/.local/lib/goose-style/VoiceOrb.qml`, with a fragment shader) is the talk indicator: a smoked-glass
+orb that listens, thinks and speaks, with a software fallback for renderers that cannot run the shader.
+
+Voice stays local. Dictation records only when asked, transcribes offline and delivers the text with guards
+(`xhr1s-dictation`). Speech playback is local with immediate stop and mute keys (`xhr1s-speech`). In a live talk
+session the microphone and audio files never leave the machine; only the corrected transcript is sent.
+
+### One palette for every menu
+
+![The command palette](docs/images/command-palette.webp)
+
+`goose-pick` is a drop-in for `fuzzel --dmenu` that hands the menu to a resident Quickshell launcher, so menus open
+on the key press with no process to start (and fall back to fuzzel if the resident does not answer). The same
+palette serves `Super+Space`, file search, clipboard history, workspaces and projects.
+
+### Notifications that survive a shell restart
+
+<img src="docs/images/notifications.webp" alt="Notification cards" width="520">
+
+`goose-notify` owns `org.freedesktop.Notifications` in its own Quickshell process, so a shell restart never drops
+the bus name. It draws cards, keeps the session history for the notification center, handles game, Do not disturb
+and presentation modes, and offers inline reply for any app that sends `inline-reply`. Notification text is never
+written to disk or logged.
+
+### The dock
+
+![The dock: workspaces, running apps and status](docs/images/dock.webp)
+
+Islands for running apps, minimized windows, background apps (the shell is the tray host), notes and status.
+
+### Task Manager
+
+![The Task Manager's CPU page](docs/images/task-manager.webp)
+
+`Ctrl+Shift+Escape`: apps, processes, performance, services and startup entries, with per-app GPU use and per-app
+TCP traffic from the kernel's `sock_diag`.
+
+### Lock screen
+
+![The lock screen](docs/images/lock-screen.webp)
+
+Written in Quickshell on `ext-session-lock`: one goose on the centre line, the password field under it, and a very
+large faint goose on every screen without the pointer. The card follows the pointer between screens.
+
+### Notes
+
+<img src="docs/images/notes.webp" alt="Two Markdown sticky notes" width="720">
+
+Markdown sticky notes (GTK) with a dock slot and a notes browser. The agent gets bounded, journalled operations
+instead of file access (`goose-notes/agent_api.py`): read, append, replace, create, and trash to the system Trash.
+
+### Contacts, with a duplicate review
+
+![The contacts app's Clean up view proposing merges](docs/images/contacts-cleanup.webp)
+
+A contacts app on a local vCard folder, with duplicate review: local heuristics first, then a capped model check.
+
+### Image viewer
+
+![The image viewer](docs/images/image-viewer.webp)
+
+Crop and mark-up, a filmstrip of the folder, and a Send to menu.
+
+### Presenting
+
+![The presenter overlay drawing on a slide](docs/images/presenter.webp)
+
+A presenter overlay with ink, a laser pointer, a spotlight and key chips, plus a projector mirror and pointer zoom.
+
+### And the rest
 
 **Releasing a captured pointer.** `Super+Escape` frees the mouse from a game that has captured it, through a small
 native Hyprland plugin (`native/mouse-release`): it queries the real pointer constraint, releases held buttons,
 keeps the game from grabbing the pointer again, and hands it back on a click. A 30-case suite runs each test in a
 nested Hyprland inside a sandbox, with no host input or GPU.
 
-**One palette for every menu.** `goose-pick` is a drop-in for `fuzzel --dmenu` that hands the menu to a resident
-Quickshell launcher, so menus open on the key press with no process to start (and fall back to fuzzel if the
-resident does not answer). The same palette serves `Super+Space`, file search, clipboard history, workspaces
-and projects.
-
-**Notifications.** `goose-notify` owns `org.freedesktop.Notifications` in its own Quickshell process, so a shell
-restart never drops the bus name. It draws cards, keeps the session history for the notification center, handles
-game, Do not disturb and presentation modes, and offers inline reply for any app that sends `inline-reply`.
-Notification text is never written to disk or logged.
-
-**Task Manager.** `Ctrl+Shift+Escape`: apps, processes, performance, services and startup entries, with per-app
-GPU use and per-app TCP traffic from the kernel's `sock_diag`.
-
-**And the rest of a daily desktop:** Markdown sticky notes (GTK) with a dock slot and a notes browser; a dock with
-islands for running apps, minimized windows, background apps (the shell is the tray host), notes and status;
-screenshots, screen recording and an instant replay buffer; a presenter overlay (ink, laser pointer, spotlight,
-key chips) with a projector mirror and pointer zoom; an image viewer with crop and mark-up; a webcam bubble for
-recordings and calls; a contacts app on a local vCard folder, with duplicate review (local heuristics, then a
-capped model check); a calendar; animated ASCII and GIF wallpapers with native Qt plugins and a visibility policy;
-and a lock screen written in Quickshell.
+Also here: screenshots, screen recording and an instant replay buffer; a webcam bubble for recordings and calls; a
+calendar; and animated ASCII and GIF wallpapers with native Qt plugins and a visibility policy.
 
 ## Architecture
 
@@ -95,7 +161,7 @@ flowchart LR
 | `native/` | The mouse-release Hyprland plugin and its test harness |
 | `system/` | Patches to Thunar (custom folder icons, dialog styling) and their build script |
 | `tests/` | Python, QML and Lua tests (fake Hyprland, fake D-Bus services) |
-| `docs/` | Notes on the dock's conversation bubbles and on launcher keywords |
+| `docs/` | Notes on the dock's conversation bubbles and on launcher keywords; `docs/images/` holds the pictures in this README |
 
 ## How it is deployed
 

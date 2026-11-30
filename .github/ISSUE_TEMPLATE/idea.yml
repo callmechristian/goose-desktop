@@ -1,0 +1,20 @@
+name: Idea
+description: A suggestion or a question about how something is done
+labels: [idea]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas are welcome. This desktop is shaped for one person, so it may not fit, but it is good to hear.
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What you would like to see, or what you are wondering about.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The problem it would solve, or what you do today instead.
